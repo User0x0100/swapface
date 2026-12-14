@@ -17,6 +17,8 @@
 
 `[train]` 包含 `batch_size`、`precision` (`fp32/fp16/bf16`)、`device`、`compile_module`、`compile_mode` 和日志/样本/检查点间隔，不再有 `stage`。`compile_mode` 原样传递给 PyTorch `torch.compile(mode=...)`，不额外校验；`compile_module = false` 时不使用。默认 `max-autotune-no-cudagraphs`，常见模式为 `default`（标准优化）、`reduce-overhead`（尝试减少 Python/Kernel Launch 开销，通常使用 CUDA Graph）、`max-autotune`（更积极的内核调优）、`max-autotune-no-cudagraphs`（积极调优但禁用 CUDA Graph）。具体支持模式以安装的 PyTorch 版本为准。
 
+训练进程统一关闭 TF32、FP16/BF16 矩阵乘法低精度归约、FP16 低精度累加以及 Inductor 和自定义 GPU 扩展的 fast-math 优化；FP32 矩阵乘法使用 `highest`。保留配置显式选择的 AMP 精度及原有确定性策略。
+
 - `[optimizer.generator]`、`[optimizer.discriminator]`：两组 Adam 的学习率，`betas=(0,0.99)`，融合优化器。
 - `[scheduler.generator]`、`[scheduler.discriminator]`：各自的 `none/cosine` 调度。
 - `[discriminator]`：只有一个全分辨率判别器，支持 `FIR_MINIBATCH_STD/INSTANCE_NORM_RESIDUAL/UNET`。UNET 的 R1 强制关闭。
@@ -314,6 +316,6 @@ uv run --no-sync python tools/prepare_occluders.py \
 
 `[loss.smirk]` 提供 `enable`、`pose_weight`、`expression_weight`、`jaw_weight`、`eyelid_weight`。使用冻结的 SMIRK Encoder 监督生成图像与 Target 的头部姿态、表情、下颌和眼睑运动。几何增强开启时，先恢复至 Target canonical 坐标系，再使用 RGB `[0,1]`、224×224 的 FP32 输入。
 
-Jaw/Eyelid 越界时仍通过 Straight-Through 估计保持训练梯度，Pose 旋转矩阵与损失归约也固定 FP32。Target 教师结果在一个训练 step 内复用，跳过非有限结果；日志分别记录 `smirk_pose_loss`、`smirk_expression_loss`、`smirk_jaw_loss`、`smirk_eyelid_loss`。该模型不直接约束完整嘴唇轮廓和眼球注视方向（后者由 Gaze Loss 负责）。
+Jaw/Eyelid 越界时仍通过 Straight-Through 估计保持训练梯度，Pose 旋转矩阵与损失归约也固定 FP32。SMIRK 权重、输入、前向和损失始终保持 FP32（不受训练 AMP 配置影响）。启用 `compile_module` 时，参考编码和生成分支损失分别使用统一的 `compile_mode` 编译；样本梯度可视化仍使用独立的 Eager 路径。Target 教师结果在一个训练 step 内复用，跳过非有限结果；日志分别记录 `smirk_pose_loss`、`smirk_expression_loss`、`smirk_jaw_loss`、`smirk_eyelid_loss`。该模型不直接约束完整嘴唇轮廓和眼球注视方向（后者由 Gaze Loss 负责）。
 
 SMIRK 预训练模型由 Hugging Face `Skywork/SkyReels-A1` 仓库的 `extra_models/smirk/SMIRK_em1.pt` 自动下载，固定 revision `6cee256d5ea38dbbe87ff026566c95b6401d3124` 与 SHA-256 `26b234e3cc31a5de226bcba4321bb5d7343a2ad48234c028b57a1c2f8c2d22d0`。未获取到可信的权重时拒绝继续，而非使用随机教师。输出是否匹配真实训练人脸仍需单独验证。

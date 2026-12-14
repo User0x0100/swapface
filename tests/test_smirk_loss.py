@@ -226,3 +226,43 @@ def test_smirk_occlusion_reduces_only_affected_sample_gradient():
     assert generated.grad[1].abs().sum() == 0
     with pytest.raises(ValueError, match="shape 不匹配"):
         loss.forward_components(generated, reference, reference_features=features, sample_weights=torch.tensor([1.0]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
+@pytest.mark.parametrize("amp_dtype", [torch.float16, torch.bfloat16])
+def test_compiled_smirk_disables_outer_amp_for_encoder_and_losses(amp_dtype):
+    if amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 is unsupported")
+
+    class ConvEncoder(_ToyEncoder):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(3, 3, 1).requires_grad_(False)
+
+        def forward(self, images):
+            x = self.conv(images)
+            assert x.dtype == torch.float32
+            return super().forward(x)
+
+    loss = SMIRKMotionLoss(encoder=ConvEncoder(), pose_weight=1, expression_weight=1,
+                           jaw_weight=1, eyelid_weight=1).cuda()
+    reference = torch.rand(2, 3, 32, 32, device="cuda")
+    generated = torch.rand_like(reference)
+    compiled_reference = torch.compile(loss.encode_reference, backend="aot_eager", fullgraph=True, dynamic=False)
+    compiled_loss = torch.compile(loss.forward_components, backend="aot_eager", fullgraph=True, dynamic=False)
+
+    def evaluate(encode, forward, amp_enabled):
+        x = generated.detach().requires_grad_(True)
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_enabled):
+            target = encode(reference)
+            components = forward(x, reference, reference_features=target)
+            assert all(v.dtype == torch.float32 for v in components.values())
+            total = sum(components.values())
+        total.backward()
+        return total.detach(), x.grad
+
+    expected, expected_grad = evaluate(loss.encode_reference, loss.forward_components, False)
+    actual, actual_grad = evaluate(compiled_reference, compiled_loss, True)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_grad, expected_grad)
+    assert all(p.grad is None for p in loss.parameters())

@@ -116,8 +116,8 @@ def test_discriminator_native_conv_scope(hip, amp_enabled, amp_dtype, r1_step, d
     calls = []
 
     @contextmanager
-    def flags(*, enabled):
-        calls.append(enabled)
+    def flags(*, enabled, allow_tf32):
+        calls.append((enabled, allow_tf32))
         yield
 
     monkeypatch.setattr("swapface.train.torch.version.hip", hip)
@@ -125,7 +125,7 @@ def test_discriminator_native_conv_scope(hip, amp_enabled, amp_dtype, r1_step, d
     monkeypatch.setattr("swapface.train._scaled_backward_step", lambda *args: True)
 
     trainer._update_discriminator(torch.empty(0), torch.empty(0))
-    assert calls == ([False] if expected_native else [])
+    assert calls == ([(False, False)] if expected_native else [])
 
 
 def test_lazy_r1_second_order_gradients_and_logging() -> None:

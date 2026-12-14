@@ -167,11 +167,20 @@ def _format_sample_gradient_rows(
 
 
 def _configure_training_runtime() -> None:
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    from torch._inductor import config as inductor_config
+
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    inductor_config.use_fast_math = False
+    inductor_config.cuda.use_fast_math = False
+    inductor_config.cutlass.use_fast_math = False
+    inductor_config.rocm.use_fast_math = False
     torch.backends.cudnn.benchmark = torch.version.hip is None
     torch.backends.cudnn.deterministic = False
-    torch.set_float32_matmul_precision("high")
     torch.manual_seed(42)
 
 
@@ -475,7 +484,7 @@ class Trainer:
         if self.enable_smirk_loss:
             smirk = loss_cfg["smirk"]
             self.smirk_loss = SMIRKMotionLoss(pose_weight=smirk["pose_weight"], expression_weight=smirk["expression_weight"],
-                                              jaw_weight=smirk["jaw_weight"], eyelid_weight=smirk["eyelid_weight"]).to(self.device)
+                                              jaw_weight=smirk["jaw_weight"], eyelid_weight=smirk["eyelid_weight"]).to(device=self.device, dtype=torch.float32)
         if self.enable_vgg_loss:
             self.vgg_loss = VGGPerceptualLoss(layer_weights=loss_cfg["vgg"]["weights"], reduction="none").to(self.device)
         self.face_parser: FaceMasker | None = None
@@ -502,6 +511,9 @@ class Trainer:
             self.generator_id_encoder_forward = _compile_training_callable(self.generator_id_encoder, compile_mode)
             self.identity_embeddings_forward = _compile_training_callable(self.id_loss.extract_identity_embeddings, compile_mode)
             if self.enable_gaze_loss: self.gaze_loss_forward = _compile_training_callable(self.gaze_loss, compile_mode)
+            if self.enable_smirk_loss:
+                self.smirk_reference_forward = _compile_training_callable(self.smirk_loss.encode_reference, compile_mode)
+                self.smirk_loss_forward = _compile_training_callable(self.smirk_loss.forward_components, compile_mode)
             if self.enable_vgg_loss: self.vgg_loss_forward = _compile_training_callable(self.vgg_loss, compile_mode)
         else:
             self.train_g = self.net_g.core
@@ -509,6 +521,9 @@ class Trainer:
             self.generator_id_encoder_forward = self.generator_id_encoder
             self.identity_embeddings_forward = self.id_loss.extract_identity_embeddings
             if self.enable_gaze_loss: self.gaze_loss_forward = self.gaze_loss
+            if self.enable_smirk_loss:
+                self.smirk_reference_forward = self.smirk_loss.encode_reference
+                self.smirk_loss_forward = self.smirk_loss.forward_components
             if self.enable_vgg_loss: self.vgg_loss_forward = self.vgg_loss
 
         self.run_paths = RunPaths.from_root(run_dir)
@@ -615,7 +630,7 @@ class Trainer:
         # Other discriminators and CUDA keep their original backend selection.
         use_native_conv = (torch.version.hip is not None and isinstance(self.net_d, FIRMinibatchStdDiscriminator)
                            and (self._is_r1_step() or (self.amp_enabled and self.amp_dtype == torch.bfloat16)))
-        backend = torch.backends.cudnn.flags(enabled=False) if use_native_conv else nullcontext()
+        backend = torch.backends.cudnn.flags(enabled=False, allow_tf32=False) if use_native_conv else nullcontext()
         with backend:
             for retry in range(MAX_AMP_OVERFLOW_RETRIES):
                 self.optim_d.zero_grad(set_to_none=True)
@@ -672,7 +687,7 @@ class Trainer:
                 self.log("gaze_loss", gaze)
                 total = total + gaze
             if self.enable_smirk_loss:
-                smirk = self.smirk_loss.forward_components(restored, canonical, reference_features=smirk_reference, sample_weights=smirk_sample_weights)
+                smirk = self.smirk_loss_forward(restored, canonical, reference_features=smirk_reference, sample_weights=smirk_sample_weights)
                 for name, value in smirk.items(): self.log(f"smirk_{name}_loss", value)
                 if smirk: total = total + torch.stack(tuple(smirk.values())).sum()
         if self.enable_vgg_loss:
@@ -763,6 +778,7 @@ class Trainer:
                 x = generated.detach().requires_grad_(True)
                 add("GAZE GRAD", self.gaze_loss_forward(restored(x), canonical), x)
         if self.enable_smirk_loss:
+            # Preview uses eager autograd.grad, independently of the training CUDA graphs.
             with torch.enable_grad():
                 x = generated.detach().requires_grad_(True)
                 components = self.smirk_loss.forward_components(restored(x), canonical, reference_features=smirk_reference, sample_weights=weights)
@@ -863,7 +879,7 @@ class Trainer:
                 if self.use_cosine_lr_d: self.lr_scheduler_d.step()
                 with torch.no_grad(), autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                     source_identity = id_vectors if self.reuse_generator_identity_for_source else self.identity_embeddings_forward(id_faces)
-                smirk_reference = self.smirk_loss.encode_reference(canonical) if self.enable_smirk_loss else None
+                smirk_reference = self.smirk_reference_forward(canonical) if self.enable_smirk_loss else None
                 self.net_d.requires_grad_(False)
                 was_training = self.net_d.training
                 self.net_d.eval()

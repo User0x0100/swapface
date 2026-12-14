@@ -472,7 +472,7 @@ def initialize_upfirdn2d() -> None:
             sources=[str(base_dir / "upfirdn2d.cpp"), str(base_dir / "upfirdn2d.cu")],
             is_python_module=False,
             verbose=True,
-            extra_cuda_cflags=["-O3", "-ffast-math"] if torch.version.hip is not None else ["-O3", "-use_fast_math", "--expt-relaxed-constexpr"],
+            extra_cuda_cflags=["-O3"] if torch.version.hip is not None else ["-O3", "--expt-relaxed-constexpr"],
             extra_cflags=["-O3"],
         )
 
