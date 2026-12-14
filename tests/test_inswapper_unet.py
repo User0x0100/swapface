@@ -7,26 +7,40 @@ import pytest
 import torch
 from torch import nn
 
-from models.networks import Generator, IDInject, InSwapper
+from models.networks import FiLM, Generator, IDInject, InSwapper
 from swapface.config import _normalize_generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import load_generator
-from swapface.split_identity import build_split_models
+from swapface.split_identity import PrecomputedFiLM, build_split_models
 
 
 def test_identity_residual_initialization() -> None:
     torch.manual_seed(2026)
     block = IDInject(channels=128, w_dim=512)
-    for adain, gamma_std, gamma_bias, beta_std in (
-        (block.adain0, 0.01, 1.0, 0.01),
-        (block.adain1, 0.1, 0.5, 0.02),
+    for film, gamma_std, gamma_bias, beta_std in (
+        (block.film0, 0.01, 1.0, 0.01),
+        (block.film1, 0.1, 0.5, 0.02),
     ):
-        gamma, beta = adain.linear.weight.chunk(2)
-        gamma_b, beta_b = adain.linear.bias.chunk(2)
+        gamma, beta = film.linear.weight.chunk(2)
+        gamma_b, beta_b = film.linear.bias.chunk(2)
         assert gamma.std().item() == pytest.approx(gamma_std, rel=0.02)
         assert beta.std().item() == pytest.approx(beta_std, rel=0.02)
         torch.testing.assert_close(gamma_b, torch.full_like(gamma_b, gamma_bias))
         torch.testing.assert_close(beta_b, torch.zeros_like(beta_b))
+
+
+def test_film_preserves_feature_statistics_under_affine_modulation() -> None:
+    film = FiLM(channels=2, w_dim=2)
+    with torch.no_grad():
+        film.linear.weight.copy_(torch.eye(2).repeat(2, 1))
+        film.linear.bias.zero_()
+
+    x = torch.arange(1, 17, dtype=torch.float32).reshape(2, 2, 2, 2)
+    w = torch.tensor([[2.0, -1.0], [0.5, 3.0]])
+    expected = x * w[:, :, None, None] + w[:, :, None, None]
+    torch.testing.assert_close(film(x, w), expected)
+    torch.testing.assert_close(PrecomputedFiLM(2)(x, film.linear(w)), expected)
+    assert not any(isinstance(m, nn.InstanceNorm2d) for m in film.modules())
 
 
 @pytest.mark.parametrize("mode", ["cat", "add"])

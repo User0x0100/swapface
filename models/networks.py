@@ -7,16 +7,14 @@ from torch import Tensor, nn
 from .stylegan2 import Generator as StyleGAN2Generator
 
 
-class AdaIN(nn.Module):
+class FiLM(nn.Module):
     def __init__(
         self, channels: int, w_dim: int, *,
         gamma_std: float = 0.01, gamma_bias: float = 1.0, beta_std: float = 0.01,
     ) -> None:
         super().__init__()
 
-        self.norm = nn.InstanceNorm2d(channels, affine=False, eps=1e-8)
-        # InSwapper-style affine modulation: one id_dim -> 2*C projection,
-        # First half gamma, second half beta.
+        # Identity-conditioned channel-wise scale and bias without normalization.
         self.linear = nn.Linear(w_dim, channels * 2)
         nn.init.normal_(self.linear.weight[:channels], std=gamma_std)
         nn.init.normal_(self.linear.weight[channels:], std=beta_std)
@@ -25,7 +23,7 @@ class AdaIN(nn.Module):
 
     def forward(self, x: Tensor, id_feat: Tensor) -> Tensor:
         gamma, beta = self.linear(id_feat).chunk(2, dim=1)
-        return self.norm(x) * gamma[:, :, None, None] + beta[:, :, None, None]
+        return x * gamma[:, :, None, None] + beta[:, :, None, None]
 
 
 class IDInject(nn.Module):
@@ -34,19 +32,19 @@ class IDInject(nn.Module):
 
         self.act = nn.SiLU()
 
-        self.adain0 = AdaIN(channels, w_dim)
+        self.film0 = FiLM(channels, w_dim)
         self.conv0 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, padding_mode="reflect")
 
-        self.adain1 = AdaIN(channels, w_dim, gamma_std=0.1, gamma_bias=0.5, beta_std=0.02)
+        self.film1 = FiLM(channels, w_dim, gamma_std=0.1, gamma_bias=0.5, beta_std=0.02)
         self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, padding_mode="reflect")
 
     def forward(self, x: Tensor, w: Tensor) -> Tensor:
         residual = self.conv0(x)
-        residual = self.adain0(residual, w)
+        residual = self.film0(residual, w)
         residual = self.act(residual)
 
         residual = self.conv1(residual)
-        residual = self.adain1(residual, w)
+        residual = self.film1(residual, w)
 
         return x + residual
 
@@ -88,14 +86,13 @@ class DownSample(nn.Sequential):
 
 
 class WSpaceMap(nn.Sequential):
-    """Two Linear-SiLU layers mapping identity into one shared W."""
+    """Linear-SiLU-Linear mapping identity into one shared W."""
 
     def __init__(self, id_dim: int) -> None:
         super().__init__(
             nn.Linear(id_dim, id_dim),
             nn.SiLU(),
             nn.Linear(id_dim, id_dim),
-            nn.SiLU(),
         )
         self.input_scale = math.sqrt(id_dim)
         nn.init.zeros_(self[0].bias)

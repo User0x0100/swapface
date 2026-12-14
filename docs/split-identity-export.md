@@ -2,7 +2,7 @@
 
 单阶段 InSwapper 和 StyleGAN2 使用同一接口：服务端输入已对齐 Source 图像，输出身份调制条件；客户端输入 Target 图像与该条件，直接输出最终分辨率 RGB 图像。
 
-- InSwapper 的服务端包含身份编码器、共享 W 的 WSpaceMap 和 Bottleneck 每个 AdaIN 的独立线性层。客户端包含 FromRGB、完整 U-Net（包括启用的 cat/add Skip）、预计算 AdaIN、ToRGB，不保留身份映射权重。
+- InSwapper 的服务端包含身份编码器、共享 W 的 WSpaceMap 和 Bottleneck 每个 FiLM 的独立线性层。客户端包含 FromRGB、完整 U-Net（包括启用的 cat/add Skip）、预计算 FiLM、ToRGB，不保留身份映射权重。
 - StyleGAN2 的服务端包含身份编码器、ID Mapping、Style Mapping 与各调制线性层；客户端包含原 StyleSwap Target 编码、Synthesis、可选 Mask 分支。
 - 两者的完整 Generator 与客户端+服务端组合在数学上等价，更新 U-Net 跳层必须同步更新 `PrecomputedInSwapper`。
 - 仅发布 `client.onnx`；`server.onnx` 为服务端私有。导出结果的 manifest 使用 `generator_type` 字段及 `SPLIT_PROTOCOL_VERSION=3`。该协议不兼容旧版使用 `coarse_type` 的消费端，需要同步调整客户端协议解析。
@@ -36,7 +36,7 @@ onnx_export/
 - 服务端输入：`faces`，ArcFace112 RGB、float32、`[-1,1]`；输出：`identity_condition`，`[B,D]`，不含原始 512 维 embedding。
 - 客户端输入：`faces`（目标分辨率与 checkpoint 的对齐方式一致）、`identity_condition`；输出：`swapped_faces`，最终单阶段 RGB 图像。
 - 默认 NHWC，也可指定 `--nchw`。`B` 为导出时固定 batch，`D` 取决于生成器架构；身份条件始终 `[B,D]`，与图像布局无关。
-- InSwapper 条件拼接：依次遍历 Bottleneck `latent_space.layers`，每层 `adain0` 后接 `adain1`，每个 AdaIN 先 gamma 后 beta。
+- InSwapper 条件拼接：依次遍历 Bottleneck `latent_space.layers`，每层 `film0` 后接 `film1`，每个 FiLM 先 gamma 后 beta；客户端直接应用 `x * gamma + beta`，不执行实例归一化。旧 AdaIN 导出模型与新 FiLM 模型不可混用，应重新成对导出。
 - StyleGAN2 条件拼接：`conv_first`、`to_rgb_first`，然后每个 Stage 的 `conv0`、`conv1`、`to_rgb`，与 Target 注入方式无关。
 - 对同一身份和生成器，`identity_condition` 可缓存并复用；切换身份或模型需重新生成。
 

@@ -219,7 +219,7 @@ def _test_pair_identity() -> None:
     assert initial["pair_id"] != pair(layout="NCHW")["pair_id"]
     changed = deepcopy(model)
     with torch.no_grad():
-        changed.core.latent_space.layers[0].adain0.linear.weight[0, 0] += 0.125
+        changed.core.latent_space.layers[0].film0.linear.weight[0, 0] += 0.125
     assert initial["generator_id"] != pair(gen=changed)["generator_id"]
     assert initial["encoder_id"] == pair(gen=changed)["encoder_id"]
     changed_mapping = deepcopy(model)

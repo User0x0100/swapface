@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from models.networks import AdaIN, Generator, IDInject, InSwapper, WSpaceMap
+from models.networks import FiLM, Generator, IDInject, InSwapper, WSpaceMap
 from swapface.config import _normalize_generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import load_generator
@@ -22,10 +22,10 @@ def main() -> None:
     torch.manual_seed(2026)
     mapping = WSpaceMap(512)
     torch.manual_seed(2026)
-    expected = nn.Sequential(nn.Linear(512, 512), nn.SiLU(), nn.Linear(512, 512), nn.SiLU())
+    expected = nn.Sequential(nn.Linear(512, 512), nn.SiLU(), nn.Linear(512, 512))
     nn.init.zeros_(expected[0].bias)
     nn.init.zeros_(expected[2].bias)
-    assert len(mapping) == 4
+    assert len(mapping) == 3
     for key, value in expected.state_dict().items():
         torch.testing.assert_close(mapping.state_dict()[key], value, rtol=0, atol=0)
     identity = F.normalize(torch.randn(2, 512), dim=1)
@@ -41,7 +41,7 @@ def main() -> None:
             assert len(net.latent_space.layers) == 2
             for block in net.latent_space.layers:
                 assert isinstance(block, IDInject)
-                assert isinstance(block.adain0, AdaIN)
+                assert isinstance(block.film0, FiLM)
                 assert isinstance(block.act, nn.SiLU)
                 assert block.conv0.padding_mode == block.conv1.padding_mode == "reflect"
             identity = torch.randn(1, 512, requires_grad=True)
@@ -74,7 +74,7 @@ def main() -> None:
         }, path)
         loaded, _, step = load_generator(path)
         assert step == 1 and loaded.network_cfg == model.network_cfg
-    print("PASS: InSwapper single-stage U-Net, AdaIN bottleneck, skips, gradients, checkpoint")
+    print("PASS: InSwapper single-stage U-Net, FiLM bottleneck, skips, gradients, checkpoint")
 
 
 if __name__ == "__main__":

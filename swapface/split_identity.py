@@ -36,7 +36,7 @@ class InSwapperProjection(nn.Module):
         self.linears = nn.ModuleList(
             deepcopy(projection)
             for layer in coarse.latent_space.layers
-            for projection in (layer.adain0.linear, layer.adain1.linear)
+            for projection in (layer.film0.linear, layer.film1.linear)
         )
         self.width = sum(linear.out_features for linear in self.linears)
 
@@ -45,17 +45,16 @@ class InSwapperProjection(nn.Module):
         return torch.cat([linear(w) for linear in self.linears], dim=1)
 
 
-class PrecomputedAdaIN(nn.Module):
-    def __init__(self, adain: nn.Module) -> None:
+class PrecomputedFiLM(nn.Module):
+    def __init__(self, channels: int) -> None:
         super().__init__()
-        self.norm = deepcopy(adain.norm)
+        self.channels = channels
 
     def forward(self, x: Tensor, gamma_beta: Tensor) -> Tensor:
         # Static channel slices are exported as ONNX Slice, not SplitToSequence.
-        channels = self.norm.num_features
-        gamma = gamma_beta[:, :channels]
-        beta = gamma_beta[:, channels:channels * 2]
-        return self.norm(x) * gamma[:, :, None, None] + beta[:, :, None, None]
+        gamma = gamma_beta[:, :self.channels]
+        beta = gamma_beta[:, self.channels:self.channels * 2]
+        return x * gamma[:, :, None, None] + beta[:, :, None, None]
 
 
 class PrecomputedIDInject(nn.Module):
@@ -63,13 +62,13 @@ class PrecomputedIDInject(nn.Module):
         super().__init__()
         self.conv0 = deepcopy(block.conv0)
         self.conv1 = deepcopy(block.conv1)
-        self.adain0 = PrecomputedAdaIN(block.adain0)
-        self.adain1 = PrecomputedAdaIN(block.adain1)
+        self.film0 = PrecomputedFiLM(block.conv0.out_channels)
+        self.film1 = PrecomputedFiLM(block.conv1.out_channels)
         self.act = deepcopy(block.act)
 
     def forward(self, x: Tensor, style0: Tensor, style1: Tensor) -> Tensor:
-        residual = self.act(self.adain0(self.conv0(x), style0))
-        residual = self.adain1(self.conv1(residual), style1)
+        residual = self.act(self.film0(self.conv0(x), style0))
+        residual = self.film1(self.conv1(residual), style1)
         return x + residual
 
 
@@ -85,7 +84,7 @@ class PrecomputedInSwapper(nn.Module):
         self.to_rgb = deepcopy(generator.to_rgb)
         self.skip_mode = generator.skip_mode
         self.skip_layers = generator.skip_layers
-        self.style_widths = [block.adain0.linear.out_features for block in generator.latent_space.layers for _ in range(2)]
+        self.style_widths = [block.film0.linear.out_features for block in generator.latent_space.layers for _ in range(2)]
         self.condition_width = sum(self.style_widths)
 
     def forward(self, target: Tensor, conditioning: Tensor) -> Tensor:
