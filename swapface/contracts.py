@@ -1,6 +1,7 @@
 """训练检查点与部署模型共享的轻量格式约定。"""
 
-CHECKPOINT_VERSION = 8
+# v9: InSwapper residual normalization changes forward semantics without changing weight shapes.
+CHECKPOINT_VERSION = 9
 
 ONNX_CONTRACT = {
     "swapface.format": "3",

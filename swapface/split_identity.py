@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from models.networks import Generator, IDInject, InSwapper, StyleGAN2Swap
+from models.networks import Generator, IDInject, InSwapper, StyleGAN2Swap, residual_rms_norm
 from models.stylegan2 import ModulatedConv2d, StyledConv, SynthesisStage, ToMask, ToOutput, mask_guided_target_features, mask_probability, stylegan2_mask_layer_index
 
 
@@ -67,8 +67,8 @@ class PrecomputedIDInject(nn.Module):
         self.act = deepcopy(block.act)
 
     def forward(self, x: Tensor, style0: Tensor, style1: Tensor) -> Tensor:
-        residual = self.act(self.film0(self.conv0(x), style0))
-        residual = self.film1(self.conv1(residual), style1)
+        residual = self.act(self.film0(residual_rms_norm(self.conv0(x)), style0))
+        residual = self.film1(residual_rms_norm(self.conv1(residual)), style1)
         return x + residual
 
 

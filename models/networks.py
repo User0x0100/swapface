@@ -26,6 +26,16 @@ class FiLM(nn.Module):
         return x * gamma[:, :, None, None] + beta[:, :, None, None]
 
 
+def residual_rms_norm(x: Tensor) -> Tensor:
+    """Normalize each residual sample over CHW, retaining channel/spatial ratios."""
+    # FP32 accumulation; ReduceSum exports constant axes with optimize=False,
+    # unlike the current ReduceMean exporter, which TensorRT cannot parse.
+    feature = x.float()
+    count = x.shape[1] * x.shape[2] * x.shape[3]
+    mean_square = feature.square().sum(dim=(1, 2, 3), keepdim=True) / count
+    return (feature * torch.rsqrt(mean_square + 1e-5)).to(x.dtype)
+
+
 class IDInject(nn.Module):
     def __init__(self, channels: int, w_dim: int) -> None:
         super().__init__()
@@ -35,16 +45,16 @@ class IDInject(nn.Module):
         self.film0 = FiLM(channels, w_dim)
         self.conv0 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, padding_mode="reflect")
 
-        self.film1 = FiLM(channels, w_dim, gamma_std=0.1, gamma_bias=0.5, beta_std=0.02)
+        self.film1 = FiLM(channels, w_dim, gamma_std=0.01, gamma_bias=0.1, beta_std=0.01)
         self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, padding_mode="reflect")
 
     def forward(self, x: Tensor, w: Tensor) -> Tensor:
         residual = self.conv0(x)
-        residual = self.film0(residual, w)
+        residual = self.film0(residual_rms_norm(residual), w)
         residual = self.act(residual)
 
         residual = self.conv1(residual)
-        residual = self.film1(residual, w)
+        residual = self.film1(residual_rms_norm(residual), w)
 
         return x + residual
 

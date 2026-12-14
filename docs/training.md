@@ -6,12 +6,12 @@
 
 `[generator].type` 有两个选项：
 
-- `inswapper`：完整分辨率 U-Net。`FromRGB → Encoder → LatentBlock → Decoder → ToRGB`；Bottleneck 使用 `WSpaceMap + IDInject/FiLM`：L2 归一化身份向量先乘以 `sqrt(id_dim)` 恢复单位 RMS，再通过固定 `Linear(id_dim, id_dim) → SiLU → Linear(id_dim, id_dim)`（无残差，权重采用 PyTorch 默认初始化，偏置零初始化）生成共享 W，各 FiLM 使用独立仿射层从同一 W 生成 gamma/beta，直接计算 `x * gamma + beta`，不执行实例归一化。`latent_resolution` 控制瓶颈分辨率，`num_latent` 控制身份残差块数量，`base_ch/max_ch` 控制各分辨率通道。`skip_mode = "cat" | "add"`；`skip_layers` 按 Decoder 从瓶颈向外、从 0 开始编号。空数组禁用跨级连接，最后一层是 FromRGB 与最高分辨率 Decoder 输出的融合。`latent_resolution >= 2`（Bottleneck 的反射填充卷积要求空间尺寸至少为 2）；仅缓存实际启用的 Skip 特征。
+- `inswapper`：完整分辨率 U-Net。`FromRGB → Encoder → LatentBlock → Decoder → ToRGB`；Bottleneck 使用 `WSpaceMap + IDInject/FiLM`：L2 归一化身份向量先乘以 `sqrt(id_dim)` 恢复单位 RMS，再通过固定 `Linear(id_dim, id_dim) → SiLU → Linear(id_dim, id_dim)`（无残差，权重采用 PyTorch 默认初始化，偏置零初始化）生成共享 W，各 FiLM 使用独立仿射层从同一 W 生成 gamma/beta，直接计算 `x * gamma + beta`，不执行实例归一化。每个 IDInject 的两次卷积输出均先进行逐样本 CHW RMS 归一化（无可学习参数、FP32 计算、eps=1e-5），再进行 FiLM；主残差通路不归一化。这样残差增量的 RMS 由最后一组 FiLM 的 gamma/beta 决定，而不随输入幅值成比例增长。`latent_resolution` 控制瓶颈分辨率，`num_latent` 控制身份残差块数量，`base_ch/max_ch` 控制各分辨率通道。`skip_mode = "cat" | "add"`；`skip_layers` 按 Decoder 从瓶颈向外、从 0 开始编号。空数组禁用跨级连接，最后一层是 FromRGB 与最高分辨率 Decoder 输出的融合。`latent_resolution >= 2`（Bottleneck 的反射填充卷积要求空间尺寸至少为 2）；仅缓存实际启用的 Skip 特征。
 - `stylegan2`：直接生成完整分辨率 RGB，维持 StyleSwap Target 编码和多分辨率注入。参数：`w_dim`、`mapping_layers`、`start_resolution`、`channels`、`target_inject_mode`、`target_inject_layers`。可选 `mask_enabled`、`mask_noise_blank_level`、`mask_guidance_epsilon`、`mask_guidance_interpolation`。
 
-`cat` 在对应 Decoder 层的上采样完成后与同分辨率 Encoder 特征按通道拼接，后续层的 `in_channels` 自动匹配；`add` 进行逐元素相加。没有 AAD、额外权重门控或隐藏的通道投影。 IDInject 的第一组 FiLM 保持 Gamma/Beta 权重标准差 0.01、Gamma 偏置 1；第二组采用 Gamma 权重标准差 0.1、偏置 0.5，Beta 权重标准差 0.02、偏置 0。Cat Skip 的消费卷积仅在初始化时将 Skip 输入通道权重乘以 0.1（分辨率不超过 64）或 0.25（更高分辨率）；Decoder 输入通道及 add 模式保持原初始化。
+`cat` 在对应 Decoder 层的上采样完成后与同分辨率 Encoder 特征按通道拼接，后续层的 `in_channels` 自动匹配；`add` 进行逐元素相加。没有 AAD、额外权重门控或隐藏的通道投影。 IDInject 的第一组 FiLM 保持 Gamma/Beta 权重标准差 0.01、Gamma 偏置 1；第二组采用 Gamma 权重标准差 0.01、偏置 0.1，Beta 权重标准差 0.01、偏置 0，以减小初始残差增益。Cat Skip 的消费卷积仅在初始化时将 Skip 输入通道权重乘以 0.1（分辨率不超过 64）或 0.25（更高分辨率）；Decoder 输入通道及 add 模式保持原初始化。
 
-两类生成器配置互斥；不接受其他类型专属字段。训练配置中的 `img_channels` 已删除，Generator 和 Discriminator 都默认使用 RGB 三通道；该字段不进入 canonical config 或检查点网络配置。`id_dim` 等其他参数仍按其原有设计配置。修改分辨率、跳跃层级或融合方式会改变模型架构，需新建 run。旧 AdaIN InSwapper 检查点与当前 FiLM 架构不兼容，需新建训练 run。
+两类生成器配置互斥；不接受其他类型专属字段。训练配置中的 `img_channels` 已删除，Generator 和 Discriminator 都默认使用 RGB 三通道；该字段不进入 canonical config 或检查点网络配置。`id_dim` 等其他参数仍按其原有设计配置。修改分辨率、跳跃层级或融合方式会改变模型架构，需新建 run。旧 AdaIN 和无残差 RMS 归一化的 FiLM InSwapper 检查点不能直接 Resume 或推理，需新建训练 run；显式 Branch 仍按现有权重键名及形状契约加载，但前向语义已改变，不建议用于本次结构验证。
 
 ## 训练
 
@@ -45,7 +45,7 @@
 
 派生新 run：`uv run python -m swapface.train --branch-from <model.pth> --config experiments/train.toml [--step N] [--reset-discriminator]`
 
-Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=8`、`TRAINING_SEMANTICS_VERSION=25`。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
+Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=9`（全局格式版本递增，旧 v8 检查点需使用旧版代码推理或显式 Branch）、`TRAINING_SEMANTICS_VERSION=25`。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
 
 预览：`python -m swapface.swapper --model <step.pth> --video <video> --identity <image>`；直接运行完整 Generator，不再提供中间分辨率模式。
 

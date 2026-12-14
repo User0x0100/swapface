@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from models.networks import FiLM, Generator, IDInject, InSwapper
+from models.networks import FiLM, Generator, IDInject, InSwapper, residual_rms_norm
 from swapface.config import _normalize_generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import load_generator
@@ -19,7 +19,7 @@ def test_identity_residual_initialization() -> None:
     block = IDInject(channels=128, w_dim=512)
     for film, gamma_std, gamma_bias, beta_std in (
         (block.film0, 0.01, 1.0, 0.01),
-        (block.film1, 0.1, 0.5, 0.02),
+        (block.film1, 0.01, 0.1, 0.01),
     ):
         gamma, beta = film.linear.weight.chunk(2)
         gamma_b, beta_b = film.linear.bias.chunk(2)
@@ -27,6 +27,57 @@ def test_identity_residual_initialization() -> None:
         assert beta.std().item() == pytest.approx(beta_std, rel=0.02)
         torch.testing.assert_close(gamma_b, torch.full_like(gamma_b, gamma_bias))
         torch.testing.assert_close(beta_b, torch.zeros_like(beta_b))
+
+
+def test_residual_rms_norm_preserves_sample_direction_and_bounds_rms() -> None:
+    x = torch.randn(2, 8, 4, 4, generator=torch.Generator().manual_seed(13))
+    x[1].mul_(1e4)
+    expected = torch.nn.functional.rms_norm(x, x.shape[1:], eps=1e-5)
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        v = x.to(dtype)
+        normalized = residual_rms_norm(v)
+        assert normalized.dtype == dtype
+        torch.testing.assert_close(normalized.float(), expected, atol=0.015, rtol=0.015)
+        torch.testing.assert_close(normalized.float().square().mean((1, 2, 3)), torch.ones(2), atol=0.005, rtol=0.005)
+    assert torch.count_nonzero(residual_rms_norm(torch.zeros_like(x))) == 0
+
+
+def test_identity_residual_normalizes_both_convolutions_before_film() -> None:
+    torch.manual_seed(13)
+    block = IDInject(channels=8, w_dim=16)
+    x = torch.randn(2, 8, 4, 4)
+    w = torch.randn(2, 16)
+    with torch.no_grad():
+        block.conv0.weight.mul_(3)
+        block.conv1.weight.mul_(5)
+        first = torch.nn.functional.rms_norm(block.conv0(x), x.shape[1:], eps=1e-5)
+        second = block.conv1(block.act(block.film0(first, w)))
+        expected = x + block.film1(
+            torch.nn.functional.rms_norm(second, x.shape[1:], eps=1e-5), w,
+        )
+        torch.testing.assert_close(block(x, w), expected)
+
+
+def test_identity_residual_is_bounded_independently_of_input_scale() -> None:
+    torch.manual_seed(13)
+    block = IDInject(channels=8, w_dim=16)
+    w = torch.randn(2, 16)
+    x = torch.randn(2, 8, 4, 4)
+    gamma, beta = block.film1.linear(w).chunk(2, dim=1)
+    bound = gamma.abs().amax(dim=1) + beta.square().mean(dim=1).sqrt()
+    # Large weights and inputs must not create multiplicative residual growth.
+    with torch.no_grad():
+        block.conv0.weight.mul_(100)
+        block.conv1.weight.mul_(100)
+    for scale in (1.0, 1000.0):
+        features = (x * scale).requires_grad_()
+        result = block(features, w)
+        delta = (result - features).square().mean((1, 2, 3)).sqrt()
+        assert torch.all(delta <= bound + 1e-3)
+        result.square().mean().backward()
+        assert torch.isfinite(features.grad).all()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in block.parameters())
+        block.zero_grad(set_to_none=True)
 
 
 def test_film_preserves_feature_statistics_under_affine_modulation() -> None:

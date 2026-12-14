@@ -36,7 +36,7 @@ onnx_export/
 - 服务端输入：`faces`，ArcFace112 RGB、float32、`[-1,1]`；输出：`identity_condition`，`[B,D]`，不含原始 512 维 embedding。
 - 客户端输入：`faces`（目标分辨率与 checkpoint 的对齐方式一致）、`identity_condition`；输出：`swapped_faces`，最终单阶段 RGB 图像。
 - 默认 NHWC，也可指定 `--nchw`。`B` 为导出时固定 batch，`D` 取决于生成器架构；身份条件始终 `[B,D]`，与图像布局无关。
-- InSwapper 条件拼接：依次遍历 Bottleneck `latent_space.layers`，每层 `film0` 后接 `film1`，每个 FiLM 先 gamma 后 beta；客户端直接应用 `x * gamma + beta`，不执行实例归一化。旧 AdaIN 导出模型与新 FiLM 模型不可混用，应重新成对导出。
+- InSwapper 条件拼接：依次遍历 Bottleneck `latent_space.layers`，每层 `film0` 后接 `film1`，每个 FiLM 先 gamma 后 beta；客户端在每次残差卷积后执行逐样本 CHW RMS 归一化（FP32 计算、无可学习参数、eps=1e-5），再应用 `x * gamma + beta`，不执行实例归一化。条件排列和宽度不变；生成器 ID 纳入残差归一化语义，旧模型与新模型应重新成对导出。
 - StyleGAN2 条件拼接：`conv_first`、`to_rgb_first`，然后每个 Stage 的 `conv0`、`conv1`、`to_rgb`，与 Target 注入方式无关。
 - 对同一身份和生成器，`identity_condition` 可缓存并复用；切换身份或模型需重新生成。
 
