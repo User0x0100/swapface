@@ -264,7 +264,7 @@ def test_full_trainer_branch_with_changed_loss_teacher(tmp_path, monkeypatch) ->
         for name, value in generator.state_dict().items():
             torch.testing.assert_close(trainer.net_g.state_dict()[name].cpu(), value)
     finally:
-        trainer.log_writer.close()
+        trainer.close_logs()
 
     with pytest.raises(ValueError, match="identity loss provider"):
         Trainer(cfg, run_dir=tmp_path / "resume", checkpoint_path=path,

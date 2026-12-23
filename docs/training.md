@@ -197,7 +197,7 @@ experiments/
 - `config.toml`：原始 TOML 配置快照。
 - `config.resolved.json`：含全部默认值的 canonical 配置及格式版本；Resume 以此为权威来源。
 - `metadata.json`：Run ID、状态、配置哈希及 Branch 父来源。
-- `latest.json`：指向最近一次成功保存的 checkpoint；不复制模型数据。
+- `latest.json`：指向最近一次成功发布的 checkpoint；不复制模型数据。Resume 会核对正式文件，以处理指针滞后。
 - `checkpoints/`：模型、优化器、AMP scaler、调度器和训练状态。
 - `samples/`：EMA 输出、RGB 对比、身份输入和启用损失的梯度热力图。
 - `tensorboard/`：TensorBoard event 数据，Resume 可产生多个 event 文件。
@@ -210,7 +210,7 @@ experiments/
 
 ## 恢复、派生与状态管理
 
-- `--resume experiments/runs/<run-id>`：必须继续该 Run 的 `latest`，并读取冻结的 `config.resolved.json`。传入历史 checkpoint 会被拒绝。
+- `--resume experiments/runs/<run-id>`：继续该 Run 最新正式 checkpoint，并读取冻结的 `config.resolved.json`；必要时验证并修复 `latest`。传入历史 checkpoint 会被拒绝。
 - `--branch-from /path/to/model.pth --config experiments/train.toml`：创建新 Run，只要求来源 Generator 权重能严格加载，不限制文件名、模型配置元数据、损失教师及数据对齐方式；没有训练权重时尝试 EMA/推理权重。判别器权重不兼容则自动重置。
 - 可选 `--step N` 只影响 Branch 的新起始 completed step，不重置权重；`--strict-precision` 仅对 Resume 生效。
 - 收到一次 Ctrl+C 时请求在完整 step 边界保存并退出；进程故障不会将 partial step 误写为 latest。
@@ -377,3 +377,29 @@ python -m swapface.swapper --model /path/to/combined.onnx --video input.mp4 --id
 ```
 
 也可把独立 HQ checkpoint 挂载到普通换脸 ONNX；已融合 HQ 的 ONNX 不应重复挂载。未指定 HQ 时行为和原先一致。启用 HQ 时对齐裁剪直接使用最终高清分辨率，掩码和逆仿射使用高清结果；不是将低清裁剪放大冒充原始高清脸。
+
+## 训练 I/O 故障隔离
+
+训练循环不直接进行 TensorBoard、样本 PNG 和检查点文件的外部写入。两个独立的有界后台队列分别处理日志/预览和关键检查点：
+
+- GPU 标量仍使用现有异步 D2H 路径，完成的 CPU 标量批量入队；日志队列满、写入失败或 TensorBoard writer 损坏时打印警告并跳过本次日志，随后重建 writer。预览队列满时跳过本次预览计算；PNG 编码及原子发布由外围线程完成，写入失败不终止训练。
+- 检查点只在完整 G/D 更新、调度器和 EMA 结束后捕获独立的 CPU 快照。复制状态需要在训练侧安全完成，但 torch.save、磁盘写入、原子替换及 latest 更新都在后台执行。最多一份执行中和一份待处理快照；队列忙时延后下一次捕获，不阻塞正常训练或积累无界内存。
+- 检查点写入异常时通用地在系统临时目录生成独立恢复文件（打印准确路径），后台退避重试目标位置。仅当完整目标文件落盘后才更新 latest；若只更新 latest 失败，不重复写模型。成功发布后清理本次恢复文件。持续五分钟不能写入检查点时，在下一完整 step 边界暂停直到恢复，避免无限推进却没有可恢复状态。
+- CPU 训练图片文件读取异常时重新采样；连续失败退避，五分钟仍不可读则报错。DALI 在 external_source 阶段处理文件读取失败与空文件；DALI GPU 解码/其他图执行错误仍按原异常上报，不将任意 GPU 错误误判为 I/O。
+- 不捕获并跳过核心前向、梯度、G/D 优化器或 CUDA context 错误；现有 FP16 overflow 重试语义不变。预览的 OOM、图像处理或 CPU 内存错误仅跳过该次非关键预览，其他 GPU 错误继续上报。
+- Ctrl+C 会尝试在完整 step 捕获最终快照，关键队列有界等待，非关键 I/O 的关闭有独立短超时；若目标写入仍未完成，尽力保留系统临时目录中的最新恢复检查点并报告路径。系统临时目录不等于持久备份，运行环境被销毁时未发布内容仍可能丢失。保持原有 Resume/Branch 及 checkpoint 格式，不依赖任何特定挂载或云服务。
+
+
+### 关闭超时与本地检查点恢复
+
+RunLock 不会因为外围 I/O 的关闭超时而提前释放。尚未退出的后台写入线程保留同一把锁，直到它们全部结束；CLI 进程退出时 OS 释放文件描述符。在同一 Notebook/进程内立即重新启动时，如果旧 I/O 仍活跃，会明确拒绝重复写入。普通训练 loop 不等待该锁回收。
+
+日志若打印本地恢复 PTH 路径，且原 Run 的 latest 尚未更新，不需要 Branch 或手动编辑 latest.json。存储恢复后使用：
+
+```bash
+python -m swapface.train --resume /path/to/original/run   --recover-checkpoint /tmp/swapface-recovery-XXXX/step_000010000.pth
+```
+
+该操作在原 Run 的锁内验证 checkpoint 版本、run ID、配置哈希历史、完整训练状态以及 step；拒绝回退到已有较新正式检查点，拒绝覆盖同 step 的不同文件。只有 Trainer 实际加载模型、优化器和调度器状态成功后，才按原字节内容原子发布恢复文件并更新 latest，然后继续原 Run。重复执行相同恢复文件是幂等的；来源文件保留，不删除。
+
+普通 `--resume RUN` 也会在 RunLock 内检查已原子发布的正式 checkpoint 文件。如果最新文件存在但 latest 缺失、损坏或滞后，先验证其 Run、配置、step 和完整训练状态，再在 Trainer 成功加载后修复 latest；若最新文件验证失败或指针指向一个缺失的更高 step，则报错，不静默回退。显式指定旧 checkpoint 仍需使用 Branch。检查点后台写入发现同一步正式文件已存在时，内容完全一致则仅修复 latest；内容不同则拒绝覆盖，保留本地恢复快照并停止训练。

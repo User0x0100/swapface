@@ -1,6 +1,8 @@
 """训练数据管线共享的配置、路径扫描与采样权重逻辑。"""
 
+import logging
 import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -82,6 +84,33 @@ class ImageDecoderBackend(Enum):
 
     MIXED = "mixed"
     CPU = "cpu"
+
+
+def read_pair_with_retry(sampler, rng, read):
+    """仅重试 CPU 文件读取/解码的 OSError；不吞掉模型或 GPU 异常。
+
+    单个坏文件换一对样本，连续不可用时退避，避免无数据时空耗计算。
+    """
+    failures = 0
+    first_failure = 0.0
+    last_warning = 0.0
+    while True:
+        pair = sampler.sample(rng)
+        try:
+            return read(*pair)
+        except OSError as error:
+            now = time.monotonic()
+            failures += 1
+            if failures == 1:
+                first_failure = now
+            if failures == 1 or now - last_warning >= 10.0:
+                logging.getLogger(__name__).warning("训练图像读取失败，重新采样 %s / %s (%s)", pair[0], pair[1], error)
+                last_warning = now
+            # 单次坏图不等待；持续故障时最多等待五分钟，避免空转消耗 GPU 配额。
+            if now - first_failure >= 300.0:
+                raise OSError("训练数据持续不可读取，超过恢复等待时间") from error
+            if failures > 1:
+                time.sleep(min(5.0, 0.1 * 2 ** min(failures - 2, 6)))
 
 
 def validate_range(name: str, value: FloatRange) -> FloatRange:

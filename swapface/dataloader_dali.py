@@ -53,6 +53,7 @@ from .dataloader_common import (
     generation_alignment_rois,
     is_identity_geometry,
     prepare_source_identity_faces,
+    read_pair_with_retry,
     source_identity_mode,
     validate_range,
 )
@@ -80,9 +81,13 @@ class _RandomImagePairSource:
         # fork 不经过反序列化；在每个 worker 第一次调用时独立初始化。
         if self.rng is None:
             self.rng = np.random.default_rng()
-        src_path, dst_path, same, arcface = self.sampler.sample(self.rng)
+        return read_pair_with_retry(self.sampler, self.rng, self._read_pair)
+
+    def _read_pair(self, src_path, dst_path, same, arcface) -> tuple[ndarray, ...]:
         dst = np.fromfile(dst_path, dtype=np.uint8)
         src = dst if same and src_path == dst_path else np.fromfile(src_path, dtype=np.uint8)
+        if not dst.size or not src.size:
+            raise OSError("empty encoded image")
         outputs = (src, dst, np.asarray(same, dtype=np.bool_))
         if self.include_arcface_mask:
             outputs += (np.asarray(arcface, dtype=np.bool_),)

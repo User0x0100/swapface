@@ -5,10 +5,12 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import socket
+import threading
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime
@@ -55,6 +57,7 @@ class RunLock:
     def __init__(self, paths: RunPaths):
         self.path = paths.root / ".run.lock"
         self._file: Any | None = None
+        self._writers: list[threading.Thread] = []
 
     def __enter__(self) -> Self:
         lock_file = self.path.open("a+", encoding="utf-8")
@@ -63,20 +66,54 @@ class RunLock:
         except BlockingIOError as exc:
             lock_file.close()
             raise RuntimeError(f"run 已被另一个训练进程占用：{self.path.parent}") from exc
-        lock_file.seek(0)
-        lock_file.truncate()
-        lock_file.write(f"pid={os.getpid()} hostname={socket.gethostname()}\n")
-        lock_file.flush()
+        try:
+            lock_file.seek(0)
+            lock_file.truncate()
+            lock_file.write(f"pid={os.getpid()} hostname={socket.gethostname()}\n")
+            lock_file.flush()
+        except BaseException:
+            lock_file.close()
+            raise
         self._file = lock_file
         return self
 
-    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
-        if self._file is not None:
+    def retain_for(self, *writers: threading.Thread) -> None:
+        """注册可能在训练关闭超时后仍写入本 run 的 worker。"""
+        if self._file is None:
+            raise RuntimeError("RunLock must be held before registering writers")
+        self._writers.extend(writers)
+
+    @staticmethod
+    def _release_after_writers(lock_file: Any, writers: list[threading.Thread]) -> None:
+        try:
+            for writer in writers:
+                writer.join()
+        finally:
             try:
-                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             finally:
-                self._file.close()
-                self._file = None
+                lock_file.close()
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
+        if self._file is None:
+            return
+        lock_file, self._file = self._file, None
+        writers = [writer for writer in self._writers if writer.is_alive()]
+        self._writers.clear()
+        if writers:
+            # 已经进入的系统调用无法从 Python 线程取消；关闭超时也不能放弃写入所有权。
+            # 守护线程仅持有 fd、等待旧 worker 退出；进程结束时 OS 同样释放 fd。
+            logging.getLogger(__name__).warning("run 后台写入尚未结束，保留 RunLock 直到 worker 退出：%s", self.path.parent)
+            reaper = threading.Thread(target=self._release_after_writers, args=(lock_file, writers),
+                                      name="run-lock-reaper", daemon=True)
+            try:
+                reaper.start()
+            except BaseException:
+                # 无法启动清理线程时宁可等待，也不能提前释放仍在使用的锁。
+                self._release_after_writers(lock_file, writers)
+                raise
+        else:
+            self._release_after_writers(lock_file, [])
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -244,6 +281,46 @@ def checkpoint_step_from_name(name: str) -> int:
     return int(match.group(1))
 
 
+def latest_checkpoint_name(paths: RunPaths) -> str | None:
+    """缺失/损坏的指针可修复；真实文件系统错误仍向上报告。"""
+    try:
+        name = read_json(paths.latest)["checkpoint"]
+        checkpoint_step_from_name(name)
+        return name
+    except FileNotFoundError:
+        return None
+    except (KeyError, TypeError, ValueError):
+        logging.getLogger(__name__).warning("latest 指针损坏，将检查正式 checkpoint 文件")
+        return None
+
+
+def _newest_checkpoint(paths: RunPaths) -> Path | None:
+    # 避免 glob 吞掉目录扫描错误，不能在存储不可读时误判为旧 step。
+    candidates = {}
+    for candidate in paths.checkpoints.iterdir():
+        if not re.fullmatch(r"step_\d+\.pth", candidate.name) or not candidate.is_file():
+            continue
+        step = checkpoint_step_from_name(candidate.name)
+        if step in candidates:
+            raise ValueError(f"多个正式 checkpoint 使用同一步：{step}")
+        candidates[step] = candidate
+    return candidates[max(candidates)] if candidates else None
+
+
+def recovery_destination(paths: RunPaths, step: int) -> Path:
+    """恢复不能覆盖更新的 Run 状态；调用者必须持有 RunLock。"""
+    if type(step) is not int or step <= 0:
+        raise ValueError("recovery checkpoint step must be positive")
+    _validate_run(paths)
+    latest_name = latest_checkpoint_name(paths)
+    if latest_name is not None and checkpoint_step_from_name(latest_name) > step:
+        raise ValueError("recovery checkpoint is older than latest")
+    newest = _newest_checkpoint(paths)
+    if newest is not None and checkpoint_step_from_name(newest.name) > step:
+        raise ValueError(f"recovery checkpoint is older than existing {newest.name}")
+    return paths.checkpoints / f"step_{step:09d}.pth"
+
+
 def resolve_branch_target(target: str | os.PathLike[str]) -> Path:
     """目录使用标准 run 的 latest；显式 checkpoint 文件可直接作为 branch 来源。"""
     requested = Path(target).resolve()
@@ -259,19 +336,32 @@ def resolve_branch_target(target: str | os.PathLike[str]) -> Path:
     return checkpoint
 
 
-def resolve_resume_target(target: str | os.PathLike[str]) -> tuple[RunPaths, Path]:
-    """Resume 只能继续 run 的 latest checkpoint。"""
+def resolve_resume_paths(target: str | os.PathLike[str]) -> RunPaths:
+    """先定位 run，不在取得 RunLock 前依赖可变的 latest 指针。"""
     requested = Path(target).resolve()
     if requested.is_dir():
         paths = RunPaths.from_root(requested)
-        _validate_run(paths)
-        return paths, _checkpoint_from_latest(paths)
-
-    if not requested.is_file() or requested.parent.name != "checkpoints":
+    elif requested.is_file() and requested.parent.name == "checkpoints":
+        paths = RunPaths.from_root(requested.parent.parent)
+    else:
         raise ValueError(f"无效的 resume checkpoint：{requested}")
-    paths = RunPaths.from_root(requested.parent.parent)
     _validate_run(paths)
-    latest = _checkpoint_from_latest(paths)
-    if requested != latest:
-        raise ValueError(f"--resume 只能继续 latest checkpoint：{latest.name}；历史 checkpoint 请使用 --branch-from")
-    return paths, requested
+    return paths
+
+
+def resolve_resume_target(target: str | os.PathLike[str]) -> tuple[RunPaths, Path]:
+    """选择最新正式文件，允许恢复已原子写入但尚未更新 latest 的 checkpoint。"""
+    requested = Path(target).resolve()
+    paths = resolve_resume_paths(requested)
+    latest_name = latest_checkpoint_name(paths)
+    newest = _newest_checkpoint(paths)
+    if newest is None:
+        raise FileNotFoundError(f"latest checkpoint 不存在：{paths.checkpoints}")
+    if latest_name is not None:
+        latest_step = checkpoint_step_from_name(latest_name)
+        newest_step = checkpoint_step_from_name(newest.name)
+        if latest_step > newest_step or (latest_step == newest_step and latest_name != newest.name):
+            raise FileNotFoundError(f"latest checkpoint 不存在：{paths.checkpoints / latest_name}")
+    if requested != paths.root and requested != newest:
+        raise ValueError(f"--resume 只能继续 latest checkpoint：{newest.name}；历史 checkpoint 请使用 --branch-from")
+    return paths, newest

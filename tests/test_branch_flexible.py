@@ -126,7 +126,7 @@ def test_branch_allows_changed_metadata_and_loadable_architecture(no_pretrained_
         for key, tensor in checkpoint["net_d"]["state_dict"].items():
             torch.testing.assert_close(trainer.net_d.state_dict()[key].cpu(), tensor)
     finally:
-        trainer.log_writer.close()
+        trainer.close_logs()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
@@ -145,7 +145,7 @@ def test_branch_discriminator_reset_when_requested_or_incompatible(
         if source["net_d"]["state_dict"][key].shape == trainer.net_d.state_dict()[key].shape:
             assert not torch.equal(source["net_d"]["state_dict"][key], trainer.net_d.state_dict()[key].cpu())
     finally:
-        trainer.log_writer.close()
+        trainer.close_logs()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
@@ -159,7 +159,7 @@ def test_branch_accepts_inference_only_and_raw_checkpoint(no_pretrained_weights,
             assert trainer.branch_discriminator_state == "reset"
             assert parent["step"] == 0
         finally:
-            trainer.log_writer.close()
+            trainer.close_logs()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
@@ -193,7 +193,7 @@ def test_incompatible_discriminator_never_keeps_partially_loaded_weights(no_pret
         assert trainer.branch_discriminator_state == "reset"
         assert not torch.allclose(trainer.net_d.state_dict()["from_rgb.weight"], torch.full_like(trainer.net_d.state_dict()["from_rgb.weight"], 99.0))
     finally:
-        trainer.log_writer.close()
+        trainer.close_logs()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")

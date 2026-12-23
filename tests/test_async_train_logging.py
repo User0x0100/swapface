@@ -13,8 +13,8 @@ class CaptureWriter:
         self.records: list[tuple[str, float, int]] = []
         self.closed = False
 
-    def add_scalar(self, key: str, value: float, step: int) -> None:
-        self.records.append((key, value, step))
+    def submit_metrics(self, step, keys, values) -> None:
+        self.records.extend((f"Loss/{key}", value, step) for key, value in zip(keys, values, strict=True))
 
     def close(self) -> None:
         self.closed = True
@@ -28,7 +28,7 @@ def test_loss_logging_async_copy_preserves_step_order_and_flushes_on_close():
     trainer._completed_step = 9
     trainer.log_interval = 10
     writer = CaptureWriter()
-    trainer.log_writer = writer
+    trainer.io = writer
 
     trainer.log("g_loss", torch.tensor([2.0, 4.0], device="cuda"))
     trainer.log("d_loss", torch.tensor(1.5, device="cuda"))
@@ -62,7 +62,7 @@ def test_loss_logging_async_copy_preserves_step_order_and_flushes_on_close():
 def test_unfinished_gpu_log_copy_is_not_read_early():
     trainer = Trainer.__new__(Trainer)
     writer = CaptureWriter()
-    trainer.log_writer = writer
+    trainer.io = writer
 
     class DelayedEvent:
         def __init__(self):

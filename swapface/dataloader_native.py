@@ -21,6 +21,7 @@ from .dataloader_common import (
     generation_alignment_rois,
     is_identity_geometry,
     prepare_source_identity_faces,
+    read_pair_with_retry,
     source_identity_mode,
     validate_range,
 )
@@ -102,21 +103,22 @@ class _RandomImagePairDataset(IterableDataset[tuple[Tensor, Tensor, bool, bool, 
                 return _image_to_tensor(display), self.identity_placeholder, False
             return _image_to_tensor(display), _image_to_tensor(identity), needs_gpu_align
 
+    def _read_pair(self, src_path: str, dst_path: str, same: bool, arcface: bool):
+        if same and src_path == dst_path:
+            if self.alignment == "arcface":
+                image, identity, needs_gpu_align = self._decode_source(dst_path, False)
+            else:
+                image, identity, needs_gpu_align = self._decode_resize(dst_path), self.identity_placeholder, False
+            return image, image, True, False, identity, needs_gpu_align, needs_gpu_align
+        display, identity, src_gpu_align = self._decode_source(src_path, arcface)
+        dst, dst_gpu_align = self._decode_resize_with_meta(dst_path)
+        return display, dst, same, arcface, identity, src_gpu_align, dst_gpu_align
+
     def __iter__(self) -> Iterator[tuple[Tensor, Tensor, bool, bool, Tensor, bool, bool]]:
         # DataLoader 会为每个 worker 设置独立 torch seed；以它初始化 NumPy RNG。
         rng = np.random.default_rng(torch.initial_seed())
         while True:
-            src_path, dst_path, same, arcface = self.sampler.sample(rng)
-            if same and src_path == dst_path:
-                if self.alignment == "arcface":
-                    image, identity, needs_gpu_align = self._decode_source(dst_path, False)
-                else:
-                    image, identity, needs_gpu_align = self._decode_resize(dst_path), self.identity_placeholder, False
-                yield image, image, True, False, identity, needs_gpu_align, needs_gpu_align
-            else:
-                display, identity, src_gpu_align = self._decode_source(src_path, arcface)
-                dst, dst_gpu_align = self._decode_resize_with_meta(dst_path)
-                yield display, dst, same, arcface, identity, src_gpu_align, dst_gpu_align
+            yield read_pair_with_retry(self.sampler, rng, self._read_pair)
 
 
 def _uniform(batch_size: int, value_range: FloatRange, device: torch.device) -> Tensor:

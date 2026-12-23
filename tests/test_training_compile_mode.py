@@ -103,7 +103,7 @@ def test_trainer_keeps_independent_identity_encoders(tmp_path, monkeypatch, same
         assert images.grad is not None and images.grad.abs().sum() > 0
         assert all(p.grad is None for p in trainer.id_loss.id_encoder.parameters())
     finally:
-        trainer.log_writer.close()
+        trainer.close_logs()
 
 
 def test_training_runtime_disables_reduced_precision_and_fast_math():

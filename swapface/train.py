@@ -1,6 +1,12 @@
 import argparse
 import copy
+import hashlib
+import logging
+import os
 import signal
+import sys
+import tempfile
+import time
 from collections import deque
 from contextlib import nullcontext
 from collections.abc import Mapping
@@ -14,7 +20,6 @@ import torch.nn.functional as NF
 from torch import Tensor, optim
 from torch.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import CosineAnnealingLR
-from torch.utils.tensorboard import SummaryWriter
 from torchvision.utils import make_grid
 from tqdm import tqdm
 
@@ -45,11 +50,15 @@ from .dataloader_common import is_identity_geometry
 from .experiment import (
     RunLock,
     RunPaths,
+    checkpoint_step_from_name,
     config_sha256,
     create_run,
+    latest_checkpoint_name,
     load_metadata,
     load_resolved_config,
+    recovery_destination,
     resolve_branch_target,
+    resolve_resume_paths,
     resolve_resume_target,
     update_metadata,
     update_run_train_options,
@@ -58,12 +67,15 @@ from .experiment import (
 from .inference import load_generator
 from .occlusion import OcclusionAugmentor, gate_identity_gradient
 from .r1_matmul import make_r1_matmul_discriminator
+from .training_io import TrainingIO, cpu_checkpoint_snapshot, persist_recovery_snapshot
 
 EPS = 1e-8
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRAIN_CONFIG_PATH = PROJECT_ROOT / "experiments" / "train.toml"
 DEFAULT_RUNS_ROOT = PROJECT_ROOT / "experiments" / "runs"
 MAX_AMP_OVERFLOW_RETRIES = 16
+MAX_PENDING_LOG_COPIES = 16
+_LOG = logging.getLogger(__name__)
 # ArcFace 输入由两级缩放/仿射改为原图直接抗混叠采样，不能静默 resume 旧预处理状态。
 TRAINING_SEMANTICS_VERSION = 25
 SAMPLE_LABEL_WIDTH = 300
@@ -319,6 +331,7 @@ class Trainer:
         preloaded_checkpoint: dict[str, Any] | None = None,
         reset_discriminator: bool = False, start_step: int | None = None,
         allowed_resume_config_hashes: tuple[str, ...] = (),
+        run_lock: RunLock | None = None,
     ) -> None:
         train_cfg = config["train"]
         generator_cfg = dict(config["generator"])
@@ -553,9 +566,9 @@ class Trainer:
         self.run_paths = RunPaths.from_root(run_dir)
         self.run_id = run_id
         self.resolved_config_sha256 = resolved_config_sha256
-        for path in (self.run_paths.checkpoints, self.run_paths.samples, self.run_paths.tensorboard):
-            path.mkdir(parents=True, exist_ok=True)
-        self.log_writer = SummaryWriter(self.run_paths.tensorboard, purge_step=self.completed_step + 1 if state is not None else None)
+        self.io = TrainingIO(self.run_paths, purge_step=self.completed_step + 1 if state is not None else None,
+                             saved_step=self.completed_step if state is not None else 0, run_lock=run_lock)
+        self._checkpoint_due = False
         self._log_buffer = {}
         self._pending_logs: deque[tuple[torch.cuda.Event, int, tuple[str, ...], Tensor]] = deque()
 
@@ -583,13 +596,16 @@ class Trainer:
             elif not ready.query():
                 break
             self._pending_logs.popleft()
-            for key, val in zip(keys, values.tolist(), strict=True):
-                self.log_writer.add_scalar(f"Loss/{key}", val, step)
+            self.io.submit_metrics(step, keys, values.tolist())
 
     @torch.no_grad()
     def flush_logs(self) -> None:
         if not self._log_buffer: return
         self._write_ready_logs()
+        if len(self._pending_logs) >= MAX_PENDING_LOG_COPIES:
+            self._log_buffer.clear()
+            self.io.warn("gpu-logs", "待完成指标拷贝已满，跳过本次日志")
+            return
         keys = tuple(self._log_buffer)
         values = torch.stack(tuple(self._log_buffer[key] for key in keys)).float()
         host_values = torch.empty(values.shape, dtype=values.dtype, pin_memory=True)
@@ -599,9 +615,12 @@ class Trainer:
         self._pending_logs.append((ready, self.completed_step, keys, host_values))
         self._log_buffer.clear()
 
-    def close_logs(self) -> None:
-        self._write_ready_logs(wait=True)
-        self.log_writer.close()
+    def close_logs(self) -> bool:
+        try:
+            self._write_ready_logs(wait=True)
+        finally:
+            complete = self.io.close()
+        return complete
 
     @torch.no_grad()
     def _log_identity_threshold_metrics(self, criterion: IdentityLoss, similarity: Tensor) -> None:
@@ -731,9 +750,19 @@ class Trainer:
         torch._foreach_lerp_(self._ema_params, self._train_g_params, 1 - decay)
 
     @torch.no_grad()
-    def save_ckpt(self) -> None:
+    def save_ckpt(self, *, wait: bool = False) -> bool:
         if not self.can_save_checkpoint:
             raise RuntimeError("cannot save partial training step")
+        if self.completed_step <= self.io.last_requested_step:
+            return True
+        if wait:
+            deadline = time.monotonic() + 5.0
+            while not self.io.can_submit_checkpoint() and time.monotonic() < deadline:
+                time.sleep(0.1)
+        if not self.io.can_submit_checkpoint() and not wait:
+            self.io.warn("checkpoint-queue", "检查点队列忙，延后保存 step=%d；最近落盘 step=%d",
+                          self.completed_step, self.io.last_saved_step)
+            return False
         checkpoint = {
             "version": CHECKPOINT_VERSION,
             "step": self.completed_step,
@@ -752,15 +781,15 @@ class Trainer:
                 "lr_scheduler_d": self.lr_scheduler_d.state_dict() if self.use_cosine_lr_d else None,
             },
         }
-        target = self.run_paths.checkpoints / f"step_{self.completed_step:09d}.pth"
-        temporary = target.with_suffix(".pth.tmp")
-        try:
-            torch.save(checkpoint, temporary)
-            temporary.replace(target)
-            write_latest(self.run_paths, target)
-        except (OSError, RuntimeError):
-            temporary.unlink(missing_ok=True)
-            raise
+        # CPU 快照完成后即可继续训练；序列化及外部 I/O 由 checkpoint worker 负责。
+        snapshot = cpu_checkpoint_snapshot(checkpoint)
+        if self.io.submit_checkpoint(snapshot):
+            return True
+        if wait:
+            # 中断/失败退出时，关键队列满也尽力保留最终 step，不丢弃最后快照。
+            path = persist_recovery_snapshot(snapshot)
+            _LOG.warning("最终检查点未能发布，已保存本地恢复文件 %s", path)
+        return False
 
     def loss_grad_map(self, loss: Tensor, x: Tensor) -> tuple[Tensor, Tensor]:
         (grad,) = torch.autograd.grad(loss.sum(), x)
@@ -895,9 +924,7 @@ class Trainer:
                                                theta if self.geometry_augmentation_enabled else None,
                                                same_mask, source_embeddings, grid, gate, reference, weights))
             image = np.concatenate([_sample_row_bgr(value, label, self.batch_size) for label, value in rows], axis=0)
-        sample_file = self.run_paths.samples / f"step_{self.completed_step:09d}.png"
-        if not cv2.imwrite(str(sample_file), image, [cv2.IMWRITE_PNG_COMPRESSION, 3]):
-            raise OSError(f"cannot save sample {sample_file}")
+        self.io.submit_sample(self.completed_step, image)
 
     def train(self) -> None:
         sample = self._next_training_batch()
@@ -910,6 +937,12 @@ class Trainer:
             while True:
                 torch.compiler.cudagraph_mark_step_begin()
                 if self._stop_requested: raise KeyboardInterrupt
+                # 仅当关键检查点 I/O 长时间未恢复且队列已满时，在完整 step 边界暂停。
+                # 正常磁盘写入与短暂异常不会阻塞训练循环。
+                while self.io.checkpoint_stalled():
+                    if self._stop_requested: raise KeyboardInterrupt
+                    self.io.warn("checkpoint-stalled", "检查点长期无法落盘，暂停训练等待 I/O 恢复；最近保存 step=%d", self.io.last_saved_step)
+                    time.sleep(0.5)
                 self.optim_g.zero_grad(set_to_none=True)
                 src, dst, canonical, theta, same_mask, id_faces, gate, weights, mask_teacher = self._next_training_batch()
                 self._step_in_progress = True
@@ -950,9 +983,22 @@ class Trainer:
                 self.flush_logs()
                 progress.update(1)
                 if self._stop_requested: raise KeyboardInterrupt
-                if self.completed_step % self.checkpoint_save_every == 0: self.save_ckpt()
+                if self.completed_step % self.checkpoint_save_every == 0:
+                    self._checkpoint_due = True
+                if self._checkpoint_due:
+                    self._checkpoint_due = not self.save_ckpt()
                 if self.completed_step % self.sample_save_every == 0:
-                    self._save_sample(sample_ref, (src, dst, canonical, theta, same_mask, id_faces), sample_gate, gate, sample_weights, weights)
+                    if not self.io.can_submit_sample():
+                        self.io.warn("preview-queue", "外围 I/O 队列忙，跳过 step=%d 的预览计算", self.completed_step)
+                        continue
+                    try:
+                        self._save_sample(sample_ref, (src, dst, canonical, theta, same_mask, id_faces), sample_gate, gate, sample_weights, weights)
+                    except torch.cuda.OutOfMemoryError as error:
+                        # 预览不更新参数，且判别器 mode 由 _sample_grad_maps 恢复。
+                        _LOG.warning("预览 step=%d 显存不足，跳过本次样本：%s", self.completed_step, error)
+                        torch.cuda.empty_cache()
+                    except (OSError, cv2.error, MemoryError, ValueError) as error:
+                        _LOG.warning("预览 step=%d 生成失败，跳过：%s", self.completed_step, error)
 
 def _load_run_config(paths: RunPaths) -> dict[str, Any]:
     resolved = load_resolved_config(paths)
@@ -987,6 +1033,88 @@ def _load_branch_checkpoint(checkpoint_path: Path, *, reset_discriminator: bool)
     return checkpoint, parent
 
 
+def _checkpoint_file_digest(path: Path) -> bytes:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").digest()
+
+
+def _validate_recovery_payload(checkpoint: Any, *, run_id: str, allowed_hashes: tuple[str, ...]) -> None:
+    if not isinstance(checkpoint, dict) or checkpoint.get("version") != CHECKPOINT_VERSION:
+        raise ValueError("invalid recovery checkpoint version")
+    info = checkpoint.get("run")
+    if not isinstance(info, Mapping) or info.get("id") != run_id or info.get("config_sha256") not in allowed_hashes:
+        raise ValueError("recovery checkpoint does not match run ID/config history")
+    _require_training_config(checkpoint)
+    state = checkpoint.get("training_state")
+    required = {"net_g", "optim_g", "optim_d", "scaler_g", "scaler_d", "lr_scheduler_g", "lr_scheduler_d"}
+    if not isinstance(state, Mapping) or not required <= set(state):
+        raise ValueError("recovery checkpoint missing full training state")
+    if type(checkpoint.get("step")) is not int or checkpoint["step"] <= 0:
+        raise ValueError("recovery checkpoint step must be positive")
+
+
+def _prepare_recovery_checkpoint(paths: RunPaths, source: Path, *, run_id: str,
+                                 allowed_hashes: tuple[str, ...]) -> tuple[dict[str, Any], bytes]:
+    """仅接受完整、属于当前 Run 的恢复状态；不在校验阶段修改 latest。"""
+    with source.open("rb") as handle:
+        before = os.fstat(handle.fileno())
+        checkpoint = torch.load(handle, map_location="cpu", weights_only=False)
+        handle.seek(0)
+        digest = hashlib.file_digest(handle, "sha256").digest()
+        after = os.fstat(handle.fileno())
+    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ValueError("recovery checkpoint changed while validating")
+    _validate_recovery_payload(checkpoint, run_id=run_id, allowed_hashes=allowed_hashes)
+    destination = recovery_destination(paths, checkpoint.get("step"))
+    if destination.exists() and _checkpoint_file_digest(destination) != digest:
+        raise FileExistsError(f"recovery destination contains a different checkpoint: {destination}")
+    return checkpoint, digest
+
+
+def _publish_recovery_checkpoint(paths: RunPaths, source: Path, step: int, digest: bytes) -> Path:
+    """在 Trainer 已成功恢复完整状态且持有 RunLock 后，原子发布完整文件及 latest。"""
+    destination = recovery_destination(paths, step)
+    if destination.exists():
+        if _checkpoint_file_digest(destination) != digest:
+            raise FileExistsError(f"recovery destination contains a different checkpoint: {destination}")
+    else:
+        # 按字节复制已校验的来源，使重复恢复幂等。复制过程中验证哈希。
+        fd, name = tempfile.mkstemp(prefix=".recover-", suffix=".pth.tmp", dir=paths.checkpoints)
+        temporary = Path(name)
+        try:
+            copied = hashlib.sha256()
+            with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+                while chunk := input_file.read(4 * 1024 * 1024):
+                    copied.update(chunk)
+                    output.write(chunk)
+            if copied.digest() != digest:
+                raise ValueError("recovery checkpoint changed before publication")
+            temporary.replace(destination)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                _LOG.warning("无法清理恢复临时文件 %s", temporary, exc_info=True)
+    write_latest(paths, destination)
+    print(f"Recovered checkpoint: {destination}")
+    return destination
+
+
+def _best_effort_metadata(paths: RunPaths, **changes: Any) -> None:
+    try:
+        update_metadata(paths, **changes)
+    except Exception:
+        _LOG.exception("更新 run 元数据失败（保留训练退出状态）")
+
+
+def _finish_metadata(trainer: Trainer | None, paths: RunPaths, **changes: Any) -> None:
+    if trainer is not None and hasattr(trainer, "io"):
+        if not trainer.io.submit_metadata(**changes):
+            _LOG.warning("run 状态未能排队写入：%s", changes)
+    else:
+        _best_effort_metadata(paths, **changes)
+
+
 def main() -> None:
     _configure_training_runtime()
     parser = argparse.ArgumentParser(description="SwapFace 单阶段生成器训练")
@@ -996,6 +1124,8 @@ def main() -> None:
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--resume", type=Path, default=None)
     sources.add_argument("--branch-from", type=Path, default=None)
+    parser.add_argument("--recover-checkpoint", type=Path, default=None,
+                        help="仅 --resume RUN：验证并发布本地恢复检查点，再完整 Resume")
     parser.add_argument("--reset-discriminator", action="store_true")
     parser.add_argument("--step", type=int, default=None)
     parser.add_argument("--strict-precision", action="store_true")
@@ -1003,6 +1133,9 @@ def main() -> None:
     parser.add_argument("--compile-module", choices=("true", "false"), default=None, help="仅 --resume：覆盖 compile_module")
     args = parser.parse_args()
     is_resume, is_branch = args.resume is not None, args.branch_from is not None
+    is_recovery = args.recover_checkpoint is not None
+    if is_recovery and (not is_resume or not args.resume.is_dir()):
+        parser.error("--recover-checkpoint requires --resume RUN_DIRECTORY")
     if is_resume and (args.config is not None or args.name is not None or args.runs_root is not None):
         parser.error("--resume uses the original frozen run configuration")
     if is_branch and args.config is None:
@@ -1017,9 +1150,13 @@ def main() -> None:
         parser.error("--compile-mode/--compile-module only apply to resume")
     checkpoint = None
     preloaded = None
+    recovery_digest = None
+    repair_latest = False
     checkpoint_mode: Literal["resume", "branch"] = "resume"
-    if is_resume:
-        paths, checkpoint = resolve_resume_target(args.resume)
+    if is_recovery:
+        paths, checkpoint = RunPaths.from_root(args.resume), args.recover_checkpoint.resolve()
+    elif is_resume:
+        paths = resolve_resume_paths(args.resume)
     elif is_branch:
         checkpoint = resolve_branch_target(args.branch_from)
         resolved = load_train_config(args.config)
@@ -1030,14 +1167,24 @@ def main() -> None:
         source_path = args.config or DEFAULT_TRAIN_CONFIG_PATH
         resolved = load_train_config(source_path)
         paths = create_run(args.runs_root or DEFAULT_RUNS_ROOT, source_path, resolved, name=args.name)
-    with RunLock(paths):
+    with RunLock(paths) as run_lock:
         metadata = load_metadata(paths)
         train_updates: dict[str, str | bool] = {}
         allowed_hashes: tuple[str, ...] = ()
         if is_resume:
-            _, checkpoint = resolve_resume_target(paths.root)
+            if not is_recovery:
+                _, checkpoint = resolve_resume_target(args.resume)
+                repair_latest = latest_checkpoint_name(paths) != checkpoint.name
             resolved = _load_run_config(paths)
             allowed_hashes = (metadata["config_sha256"], *metadata.get("prior_config_sha256", []))
+            if is_recovery:
+                preloaded, recovery_digest = _prepare_recovery_checkpoint(paths, checkpoint, run_id=metadata["run_id"], allowed_hashes=allowed_hashes)
+            elif repair_latest:
+                preloaded = torch.load(checkpoint, map_location="cpu", weights_only=False)
+                _validate_recovery_payload(preloaded, run_id=metadata["run_id"], allowed_hashes=allowed_hashes)
+                if preloaded["step"] != checkpoint_step_from_name(checkpoint.name):
+                    raise ValueError("recovery checkpoint step does not match filename")
+                _LOG.warning("发现 latest 未发布的正式检查点 %s，将在完整恢复验证后修复指针", checkpoint.name)
             requested = {
                 "compile_mode": args.compile_mode,
                 "compile_module": None if args.compile_module is None else args.compile_module == "true",
@@ -1054,7 +1201,12 @@ def main() -> None:
                               run_id=metadata["run_id"], resolved_config_sha256=config_sha256(resolved),
                               strict_precision_resume=args.strict_precision, checkpoint_mode=checkpoint_mode,
                               preloaded_checkpoint=preloaded, reset_discriminator=args.reset_discriminator, start_step=args.step,
-                              allowed_resume_config_hashes=allowed_hashes)
+                              allowed_resume_config_hashes=allowed_hashes, run_lock=run_lock)
+            if is_recovery:
+                _publish_recovery_checkpoint(paths, checkpoint, preloaded["step"], recovery_digest)
+            elif repair_latest:
+                write_latest(paths, checkpoint)
+                _LOG.warning("已恢复正式检查点并修复 latest：%s", checkpoint.name)
             if train_updates:
                 update_run_train_options(paths, resolved, train_updates)
             if is_branch:
@@ -1079,18 +1231,37 @@ def main() -> None:
                 signal.signal(signal.SIGINT, previous_handler)
         except KeyboardInterrupt:
             if trainer is not None and trainer.can_save_checkpoint:
-                trainer.save_ckpt()
-                print(f"Saved interrupted checkpoint: {trainer.completed_step}")
-            update_metadata(paths, status="interrupted")
+                try:
+                    if trainer.save_ckpt(wait=True):
+                        print(f"Queued interrupted checkpoint: {trainer.completed_step}")
+                    else:
+                        _LOG.error("中断时无法排队保存最新检查点")
+                except Exception:
+                    _LOG.exception("中断检查点创建失败")
+            _finish_metadata(trainer, paths, status="interrupted")
             raise SystemExit(130) from None
         except BaseException as exc:
-            update_metadata(paths, status="failed", error={"type": type(exc).__name__, "message": str(exc)})
+            if isinstance(exc, OSError) and trainer is not None and trainer.can_save_checkpoint:
+                try:
+                    if not trainer.save_ckpt(wait=True):
+                        _LOG.error("外部 I/O 故障终止时无法排队保存最新检查点")
+                except Exception:
+                    _LOG.exception("故障终止检查点创建失败")
+            _finish_metadata(trainer, paths, status="failed", error={"type": type(exc).__name__, "message": str(exc)})
             raise
         else:
-            update_metadata(paths, status="completed")
+            _finish_metadata(trainer, paths, status="completed")
         finally:
             if trainer is not None:
-                trainer.close_logs()
+                original_error = sys.exc_info()[0] is not None
+                try:
+                    complete = trainer.close_logs()
+                    if complete is False and not original_error:
+                        raise RuntimeError("training checkpoint I/O did not finish")
+                except Exception:
+                    if not original_error:
+                        raise
+                    _LOG.exception("训练结束清理失败（保留原始异常）")
 
 
 if __name__ == "__main__":

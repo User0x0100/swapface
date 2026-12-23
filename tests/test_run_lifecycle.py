@@ -95,7 +95,9 @@ def test_latest_resume_rejects_historical_checkpoint(prepared_run):
     with pytest.raises(ValueError, match="resume checkpoint"):
         resolve_resume_target(paths.config)
     write_latest(paths, first)
-    assert resolve_resume_target(paths.root) == (paths, first)
+    assert resolve_resume_target(paths.root) == (paths, second)
+    with pytest.raises(ValueError, match="latest"):
+        resolve_resume_target(first)
     assert resolve_branch_target(paths.root) == first
 
 
@@ -232,3 +234,207 @@ def test_compile_overrides_rejected_outside_resume(monkeypatch, capsys, args):
         training.main()
     assert exc.value.code == 2
     assert '--compile-mode/--compile-module only apply to resume' in capsys.readouterr().err
+
+
+def recovery_payload(paths, resolved, step=20):
+    import torch
+    from swapface.contracts import CHECKPOINT_VERSION
+    from swapface.train import TRAINING_SEMANTICS_VERSION
+
+    return {
+        "version": CHECKPOINT_VERSION,
+        "step": step,
+        "run": {"id": paths.root.name, "config_sha256": config_sha256(resolved)},
+        "training_config": {"semantics_version": TRAINING_SEMANTICS_VERSION, "precision": "fp32"},
+        "training_state": {
+            "net_g": {"weight": torch.tensor([1.])},
+            "optim_g": {"state": {"step": 20}},
+            "optim_d": {"state": {"step": 20}},
+            "scaler_g": None, "scaler_d": None, "lr_scheduler_g": None, "lr_scheduler_d": None,
+        },
+    }
+
+
+def test_recovery_cli_publishes_only_after_resume_validation(prepared_run, monkeypatch, tmp_path):
+    import sys
+    import torch
+    import swapface.train as training
+    from swapface.experiment import read_json
+
+    paths, resolved = prepared_run
+    recovery = tmp_path / "recovery.pth"
+    checkpoint = recovery_payload(paths, resolved)
+    torch.save(checkpoint, recovery)
+    old = paths.checkpoints / "step_000000010.pth"
+    old.write_bytes(b"old checkpoint")
+    write_latest(paths, old)
+    args = ["swapface.train", "--resume", str(paths.root), "--recover-checkpoint", str(recovery)]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
+
+    class FailedTrainer:
+        def __init__(self, cfg, **kwargs):
+            assert kwargs["checkpoint_mode"] == "resume"
+            assert kwargs["preloaded_checkpoint"]["training_state"]["optim_g"]["state"]["step"] == 20
+            assert read_json(paths.latest)["checkpoint"] == old.name
+            raise ValueError("resume validation failed")
+
+    monkeypatch.setattr(training, "Trainer", FailedTrainer)
+    with pytest.raises(ValueError, match="resume validation failed"):
+        training.main()
+    assert read_json(paths.latest)["checkpoint"] == old.name
+    target = paths.checkpoints / "step_000000020.pth"
+    assert not target.exists()
+
+    class ValidTrainer:
+        def __init__(self, cfg, **kwargs):
+            assert kwargs["checkpoint_mode"] == "resume"
+            assert kwargs["preloaded_checkpoint"]["training_state"]["optim_d"]["state"]["step"] == 20
+            assert kwargs["run_id"] == paths.root.name
+
+        def train(self):
+            assert read_json(paths.latest)["checkpoint"] == target.name
+            assert recovery.read_bytes() == target.read_bytes()
+
+        def close_logs(self):
+            return True
+
+    monkeypatch.setattr(training, "Trainer", ValidTrainer)
+    training.main()
+    assert resolve_resume_target(paths.root) == (paths, target)
+    # Publication is idempotent when retrying with the same immutable recovery file.
+    training.main()
+    assert recovery.read_bytes() == target.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["bad_id", "bad_hash", "old", "missing_state", "conflict"])
+def test_recovery_rejects_invalid_or_older_checkpoint(prepared_run, tmp_path, case):
+    import torch
+    from swapface.train import _prepare_recovery_checkpoint
+    from swapface.experiment import read_json
+
+    paths, resolved = prepared_run
+    old = paths.checkpoints / "step_000000010.pth"
+    old.write_bytes(b"older")
+    write_latest(paths, old)
+    candidate = recovery_payload(paths, resolved, step=9 if case == "old" else 20)
+    if case == "bad_id":
+        candidate["run"]["id"] = "foreign"
+    if case == "bad_hash":
+        candidate["run"]["config_sha256"] = "foreign-hash"
+    if case == "missing_state":
+        del candidate["training_state"]["optim_d"]
+    if case == "conflict":
+        (paths.checkpoints / "step_000000020.pth").write_bytes(b"different")
+    source = tmp_path / "recovery.pth"
+    torch.save(candidate, source)
+    with RunLock(paths), pytest.raises((ValueError, FileExistsError)):
+        _prepare_recovery_checkpoint(paths, source, run_id=paths.root.name,
+                                     allowed_hashes=(config_sha256(resolved),))
+    assert read_json(paths.latest)["checkpoint"] == old.name
+
+
+def test_recover_initial_checkpoint_and_reject_tampered_source(prepared_run, tmp_path):
+    import torch
+    from swapface.train import _prepare_recovery_checkpoint, _publish_recovery_checkpoint
+
+    paths, resolved = prepared_run
+    source = tmp_path / "recovery.pth"
+    torch.save(recovery_payload(paths, resolved), source)
+    with RunLock(paths):
+        checkpoint, digest = _prepare_recovery_checkpoint(paths, source, run_id=paths.root.name, allowed_hashes=(config_sha256(resolved),))
+        source.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="changed before publication"):
+            _publish_recovery_checkpoint(paths, source, checkpoint["step"], digest)
+        assert not paths.latest.exists()
+        assert not list(paths.checkpoints.iterdir())
+        # First checkpoint can also recover an invalid latest pointer.
+        paths.latest.write_text("{invalid")
+        torch.save(checkpoint, source)
+        checkpoint, digest = _prepare_recovery_checkpoint(paths, source, run_id=paths.root.name, allowed_hashes=(config_sha256(resolved),))
+        target = _publish_recovery_checkpoint(paths, source, checkpoint["step"], digest)
+    assert resolve_resume_target(paths.root) == (paths, target)
+
+
+@pytest.mark.parametrize("pointer", ["stale", "missing", "invalid"])
+def test_normal_resume_repairs_latest_only_after_validation(prepared_run, monkeypatch, pointer):
+    import sys
+    import torch
+    import swapface.train as training
+    from swapface.experiment import read_json
+
+    paths, resolved = prepared_run
+    old = paths.checkpoints / "step_000000010.pth"
+    new = paths.checkpoints / "step_000000020.pth"
+    torch.save(recovery_payload(paths, resolved, step=10), old)
+    torch.save(recovery_payload(paths, resolved), new)
+    if pointer == "stale":
+        write_latest(paths, old)
+    elif pointer == "invalid":
+        paths.latest.write_text("{bad json")
+    # Partial temporary files must never be selected.
+    (paths.checkpoints / "step_000000030.pth.tmp").write_bytes(b"partial")
+    before = paths.latest.read_bytes() if paths.latest.exists() else None
+
+    def assert_unchanged():
+        assert (paths.latest.read_bytes() if paths.latest.exists() else None) == before
+
+    class FailedTrainer:
+        def __init__(self, cfg, **kwargs):
+            assert kwargs["checkpoint_path"] == new
+            assert kwargs["preloaded_checkpoint"]["step"] == 20
+            assert_unchanged()
+            raise ValueError("invalid training state")
+
+    monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "--resume", str(paths.root)])
+    monkeypatch.setattr(training, "Trainer", FailedTrainer)
+    with pytest.raises(ValueError, match="invalid training state"):
+        training.main()
+    assert_unchanged()
+
+    class ValidTrainer:
+        def __init__(self, cfg, **kwargs):
+            assert kwargs["preloaded_checkpoint"]["step"] == 20
+            assert_unchanged()
+
+        def train(self):
+            assert read_json(paths.latest)["checkpoint"] == new.name
+
+        def close_logs(self):
+            return True
+
+    monkeypatch.setattr(training, "Trainer", ValidTrainer)
+    original = new.read_bytes()
+    training.main()
+    assert new.read_bytes() == original
+    assert read_json(paths.latest)["checkpoint"] == new.name
+
+
+@pytest.mark.parametrize("case", ["wrong_step", "foreign_run", "missing_state"])
+def test_normal_resume_rejects_invalid_newer_checkpoint(prepared_run, monkeypatch, case):
+    import sys
+    import torch
+    import swapface.train as training
+    from swapface.experiment import read_json
+
+    paths, resolved = prepared_run
+    old = paths.checkpoints / "step_000000010.pth"
+    new = paths.checkpoints / "step_000000020.pth"
+    old.write_bytes(b"old")
+    write_latest(paths, old)
+    payload = recovery_payload(paths, resolved)
+    if case == "wrong_step":
+        payload["step"] = 19
+    elif case == "foreign_run":
+        payload["run"]["id"] = "foreign"
+    else:
+        del payload["training_state"]["optim_d"]
+    torch.save(payload, new)
+    monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "--resume", str(paths.root)])
+    monkeypatch.setattr(training, "Trainer", lambda *a, **k: pytest.fail("invalid checkpoint reached Trainer"))
+    with pytest.raises(ValueError):
+        training.main()
+    assert read_json(paths.latest)["checkpoint"] == old.name
+    assert new.exists()

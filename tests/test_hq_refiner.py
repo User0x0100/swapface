@@ -152,6 +152,7 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
         monkeypatch.setattr(trainer, "_save_sample", stop_after_sample)
         with pytest.raises(KeyboardInterrupt):
             trainer.train()
+        assert trainer.close_logs()
         assert trainer.completed_step == 1
         assert any(not torch.equal(before[k], v) for k, v in trainer.net_g.state_dict().items())
         for key, value in frozen.state_dict().items():
