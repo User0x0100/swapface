@@ -17,16 +17,16 @@ from torch import Tensor, nn
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 
 from .contracts import ONNX_CONTRACT
-from .export import OnnxExportOptions, export_to_onnx
-from .inference import load_generator
-from .split_identity import SplitGenerator, SplitIdentityEncoder, build_split_models
+from .export import OnnxExportOptions, export_to_onnx, hq_export_metadata
+from .inference import HQPipeline, load_generator, load_hq_refiner, validate_hq_attachment
+from .split_identity import SplitIdentityEncoder, build_split_models
 
 SPLIT_PROTOCOL_VERSION = 3
 _UNSUPPORTED_TRT_OPS = frozenset({"SplitToSequence", "SequenceAt"})
 
 
 class ClientNHWCAdapter(nn.Module):
-    def __init__(self, runtime: SplitGenerator) -> None:
+    def __init__(self, runtime: nn.Module) -> None:
         super().__init__()
         self.runtime = runtime
 
@@ -137,6 +137,7 @@ def export_split(
     output_dir: str = "onnx_export",
     file_prefix: str = "swapface",
     export_options: OnnxExportOptions | None = None,
+    hq_checkpoint: str | Path | None = None,
 ) -> tuple[Path, Path, IDEncoderProvider]:
     """Export both models and one manifest into a single release folder.
 
@@ -154,6 +155,16 @@ def export_split(
     generator, provider, step = load_generator(checkpoint_path)
     encoder = IDEncoder(provider)
     server, runtime = build_split_models(generator, encoder)
+    client_runtime: nn.Module = runtime
+    image_resolution = generator.img_resolution
+    hq_metadata: dict[str, str] = {}
+    if hq_checkpoint is not None:
+        hq, hq_step = load_hq_refiner(hq_checkpoint)
+        validate_hq_attachment(hq, generator.img_resolution, generator.face_alignment)
+        client_runtime = HQPipeline(runtime, hq).eval()
+        image_resolution = hq.img_resolution
+        hq_metadata = hq_export_metadata(hq, hq_step)
+        file_prefix += f"-hq{hq_step}"
     generator_type = server.projection.generator_type
     width = server.projection.condition_width
     layout = "NHWC" if nhwc else "NCHW"
@@ -188,14 +199,14 @@ def export_split(
     with TemporaryDirectory(prefix=".split-stage-", dir=output_root) as stage_dir:
         stage = Path(stage_dir)
 
-        client = (ClientNHWCAdapter(runtime) if nhwc else runtime).cpu().eval()
-        target_shape = (batch_size, generator.img_resolution, generator.img_resolution, generator.img_channels) if nhwc else (
-            batch_size, generator.img_channels, generator.img_resolution, generator.img_resolution,
+        client = (ClientNHWCAdapter(client_runtime) if nhwc else client_runtime).cpu().eval()
+        target_shape = (batch_size, image_resolution, image_resolution, generator.img_channels) if nhwc else (
+            batch_size, generator.img_channels, image_resolution, image_resolution,
         )
         client_path = export_to_onnx(
             client, (torch.randn(target_shape), torch.randn(batch_size, width)),
             output_dir=output_dir, file_prefix=client_name.removesuffix(".onnx"),
-            metadata=metadata | {"swapface.kind": "generator_split", "swapface.split.role": "client"},
+            metadata=metadata | {"swapface.kind": "generator_split", "swapface.split.role": "client"} | hq_metadata,
             input_names=["faces", "identity_condition"], output_name="swapped_faces",
             options=export_options, export_dir=stage,
         )

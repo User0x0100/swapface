@@ -461,6 +461,26 @@ def _normalize_generator(config: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _normalize_hq(config: dict[str, Any]) -> dict[str, Any] | None:
+    if "hq" not in config:
+        return None
+    result = _with_defaults(_table(config, "hq", "[hq]"), {
+        "inswapper_checkpoint": "", "input_resolution": 128, "img_resolution": 512,
+        "bottleneck_resolution": 16, "base_ch": 8, "max_ch": 128,
+    }, "[hq]")
+    checkpoint = result["inswapper_checkpoint"]
+    if not isinstance(checkpoint, str) or not checkpoint.strip():
+        raise ValueError("[hq].inswapper_checkpoint is required")
+    for key in ("input_resolution", "img_resolution", "bottleneck_resolution", "base_ch", "max_ch"):
+        result[key] = _int(result[key], f"hq.{key}", minimum=1)
+    resolution, low, bottleneck = (result[key] for key in ("img_resolution", "input_resolution", "bottleneck_resolution"))
+    if any(v & (v - 1) for v in (resolution, low, bottleneck)) or not (4 <= low < resolution <= 1024 and bottleneck < resolution):
+        raise ValueError("HQRefiner requires power-of-two resolutions, input < output and bottleneck < output")
+    if result["base_ch"] > result["max_ch"]:
+        raise ValueError("hq.base_ch/max_ch invalid")
+    return result
+
+
 def _normalize_discriminator_type(value: object, name: str) -> DiscriminatorType:
     if not isinstance(value, str):
         raise TypeError(f"{name} 必须为字符串，实际为 {type(value).__name__}")
@@ -583,7 +603,7 @@ def _normalize_data(config: dict[str, Any]) -> dict[str, Any]:
 
 def resolve_train_config(config: dict[str, Any]) -> dict[str, Any]:
     """严格校验配置并展开默认值，得到唯一 canonical config。"""
-    allowed_sections = {"train", "optimizer", "scheduler", "identity", "loss", "data", "generator", "discriminator"}
+    allowed_sections = {"train", "optimizer", "scheduler", "identity", "loss", "data", "generator", "discriminator", "hq"}
     unknown_sections = set(config) - allowed_sections
     if unknown_sections:
         raise ValueError(f"配置包含未知顶层字段：{sorted(unknown_sections)}")
@@ -591,12 +611,14 @@ def resolve_train_config(config: dict[str, Any]) -> dict[str, Any]:
     train = _normalize_train(config)
     discriminator = _normalize_discriminator(config)
     generator = _normalize_generator(config)
-    loss = _normalize_loss(config, mask_enabled=generator["type"] == "stylegan2" and generator["mask_enabled"])
+    hq = _normalize_hq(config)
+    resolution = hq["img_resolution"] if hq is not None else generator["img_resolution"]
+    loss = _normalize_loss(config, mask_enabled=hq is None and generator["type"] == "stylegan2" and generator["mask_enabled"])
     divisor = loss["l1"]["gaussian_blur"]
     if divisor:
-        _gaussian_blur_parameters(generator["img_resolution"], divisor)
-    if discriminator["img_resolution"] != generator["img_resolution"]:
-        raise ValueError("discriminator.img_resolution must match generator.img_resolution")
+        _gaussian_blur_parameters(resolution, divisor)
+    if discriminator["img_resolution"] != resolution:
+        raise ValueError("discriminator.img_resolution must match " + ("hq.img_resolution" if hq is not None else "generator.img_resolution"))
     discriminator_type = DiscriminatorType[discriminator["type"]]
     if discriminator_type is DiscriminatorType.UNET:
         loss["r1"]["enable"] = False
@@ -606,23 +628,27 @@ def resolve_train_config(config: dict[str, Any]) -> dict[str, Any]:
         group_size = discriminator["minibatch_std_group_size"]
         if train["batch_size"] % group_size:
             raise ValueError("train.batch_size must be divisible by discriminator.minibatch_std_group_size")
-        feature_count = int(math.log2(generator["img_resolution"])) - 2
+        feature_count = int(math.log2(resolution)) - 2
     elif discriminator_type is DiscriminatorType.UNET:
         feature_count = 4
     else:
-        feature_count = int(math.log2(generator["img_resolution"] // INSTANCE_NORM_RESIDUAL_MIN_RESOLUTION))
+        feature_count = int(math.log2(resolution // INSTANCE_NORM_RESIDUAL_MIN_RESOLUTION))
     if loss["wfm"]["enable"] and max(map(int, loss["wfm"]["weights"]), default=-1) >= feature_count:
         raise ValueError("loss.wfm.weights exceeds discriminator feature count")
-    return {
+    data = _normalize_data(config)
+    result = {
         "train": train,
         "optimizer": _normalize_optimizer(config),
         "scheduler": _normalize_scheduler(config),
         "identity": _normalize_identity(config),
         "loss": loss,
-        "data": _normalize_data(config),
+        "data": data,
         "generator": generator,
         "discriminator": discriminator,
     }
+    if hq is not None:
+        result["hq"] = hq
+    return result
 
 
 def load_train_config(path: str | Path) -> dict[str, Any]:

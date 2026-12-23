@@ -80,6 +80,24 @@ def test_identity_residual_is_bounded_independently_of_input_scale() -> None:
         block.zero_grad(set_to_none=True)
 
 
+def test_film_static_slice_matches_chunk_forward_and_gradients() -> None:
+    film = FiLM(channels=7, w_dim=5)
+    x = torch.randn(2, 7, 8, 8, requires_grad=True)
+    w = torch.randn(2, 5, requires_grad=True)
+    gamma, beta = film.linear(w).chunk(2, dim=1)
+    expected = x * gamma[:, :, None, None] + beta[:, :, None, None]
+    actual = film(x, w)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    probe = torch.randn_like(actual)
+    inputs = (x, w, *film.parameters())
+    for actual_grad, expected_grad in zip(
+        torch.autograd.grad(actual, inputs, probe),
+        torch.autograd.grad(expected, inputs, probe),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 def test_film_preserves_feature_statistics_under_affine_modulation() -> None:
     film = FiLM(channels=2, w_dim=2)
     with torch.no_grad():

@@ -1,4 +1,4 @@
-# SwapFace 单阶段换脸训练配置；不支持旧版 Coarse/HQ 双阶段配置。
+# SwapFace 单 Generator 训练配置；可通过独立 [hq] 段启用 HQRefiner 训练，禁止联合更新。
 # StyleGAN2 Mask Loss 只在 type="stylegan2" 时可配置 [loss.mask] weight=1.0。
 
 [train]
@@ -140,7 +140,7 @@ same_prob = 0.2
 
 
 
-# 选择单阶段 Generator；另一个版本配置整组注释，不要重复定义 [generator]
+# 选择换脸 Generator；其他类型配置整组注释，不要重复定义 [generator]
 [generator]
 type = "inswapper"
 img_resolution = 512
@@ -167,6 +167,18 @@ skip_layers = [0,1,2,3,4,5]
 # mask_noise_blank_level = 9
 # mask_guidance_epsilon = 1e-4
 # mask_guidance_interpolation = "bilinear"
+
+# 独立 HQRefiner 训练：取消注释整个 [hq] 段即可启用，冻结所指定 checkpoint。
+# [generator] 仍为换脸训练保留；HQ 模式的低清模型结构由 checkpoint 决定。
+# HQ 同时接收低清换脸结果与原始目标脸，异身份样本不能用目标脸作 L1/VGG 真值。
+# discriminator.img_resolution 必须匹配 hq.img_resolution。
+# [hq]
+# inswapper_checkpoint = "/path/to/inswapper128.pth"
+# input_resolution = 128
+# img_resolution = 512
+# bottleneck_resolution = 16
+# base_ch = 8
+# max_ch = 128
 
 [discriminator]
 type = "FIR_MINIBATCH_STD"  # 或 INSTANCE_NORM_RESIDUAL、UNET

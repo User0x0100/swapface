@@ -1,6 +1,6 @@
 # SwapFace 训练协议（单阶段）
 
-生成器统一直接输出 `img_resolution × img_resolution` 的 RGB 图像。不存在 Coarse/HQ 分阶段训练、HQRefiner、中间超分图像或第二个判别器。
+每个 Run 仅训练一个图像网络和一个 Discriminator：独立换脸 Generator 或由 `[hq]` 启用的 HQRefiner。HQRefiner 不属于 Generator，也不支持联合更新。
 
 ## 生成器
 
@@ -319,3 +319,61 @@ uv run --no-sync python tools/prepare_occluders.py \
 Jaw/Eyelid 越界时仍通过 Straight-Through 估计保持训练梯度，Pose 旋转矩阵与损失归约也固定 FP32。SMIRK 权重、输入、前向和损失始终保持 FP32（不受训练 AMP 配置影响）。启用 `compile_module` 时，参考编码和生成分支损失分别使用统一的 `compile_mode` 编译；样本梯度可视化仍使用独立的 Eager 路径。Target 教师结果在一个训练 step 内复用，跳过非有限结果；日志分别记录 `smirk_pose_loss`、`smirk_expression_loss`、`smirk_jaw_loss`、`smirk_eyelid_loss`。该模型不直接约束完整嘴唇轮廓和眼球注视方向（后者由 Gaze Loss 负责）。
 
 SMIRK 预训练模型由 Hugging Face `Skywork/SkyReels-A1` 仓库的 `extra_models/smirk/SMIRK_em1.pt` 自动下载，固定 revision `6cee256d5ea38dbbe87ff026566c95b6401d3124` 与 SHA-256 `26b234e3cc31a5de226bcba4321bb5d7343a2ad48234c028b57a1c2f8c2d22d0`。未获取到可信的权重时拒绝继续，而非使用随机教师。输出是否匹配真实训练人脸仍需单独验证。
+
+
+## 独立 HQRefiner（128 → 512）
+
+使用同一个 `python -m swapface.train --config ...` 入口。配置存在 `[hq]` 时仅训练 HQRefiner；没有此段时训练原有 Generator。保留原有换脸 `[generator]` 配置，HQ 训练阶段不使用它来构造换脸模型，而是读取指定检查点所记录的结构。
+
+```toml
+[hq]
+inswapper_checkpoint = "/path/to/inswapper128.pth"
+input_resolution = 128
+img_resolution = 512
+bottleneck_resolution = 16
+base_ch = 8
+max_ch = 128
+
+[discriminator]
+# 保留原有判别器类型和通道数，分辨率设为 HQ 输出尺寸。
+img_resolution = 512
+
+[loss.reconstruction]
+scope = "same"
+```
+
+冻结的 InSwapper EMA 在 eval/no_grad 下产生低分辨率结果，使用其自身记录的身份编码器（而非 `identity.provider`）及匹配的数据对齐标准。独立 HQRefiner 接收两个 RGB 张量：低分辨率换脸结果和原始目标面部；双线性重采样在 HQRefiner 内部完成，两图拼接为六通道，随后通过原版 U-Net 结构生成高清输出。仅 HQRefiner 和当前判别器参与优化和保存。
+
+复用现有训练数据、损失、AMP、torch.compile、EMA、日志、预览与 Run 管理。建议继续使用现有同身份/异身份混合采样：建议设置 L1/VGG 仅用于同身份重建，否则高清目标的身份会污染换脸结果；异身份样本的身份约束有助于避免 HQ 直接复制目标脸。HQ 预览额外显示低清换脸输入。
+
+`hq.inswapper_checkpoint` 仅存在于 Run 训练配置，不进入 HQRefiner 网络配置、EMA 权重或导出文件。保存的 HQRefiner 可与其他输入尺寸及 RGB/对齐规范一致的 InSwapper 配合，无来源模型版本或哈希绑定。更换训练样本生成器可通过 `--branch-from` 新建 Run，沿用原有 Resume 冻结配置约定。
+
+独立导出：
+
+```bash
+python -m swapface.export hq-refiner --checkpoint /path/to/hq_checkpoint.pth
+```
+
+默认 NHWC，两个输入 `swapped_faces` (128×128) 与 `original_faces` (512×512)，输出 `refined_faces` (512×512)；使用 `--nchw` 可切换布局。导出不加载 InSwapper 或身份编码器；保留实际 RGB 数值，不额外裁剪。
+
+
+### 可选挂载与融合 ONNX
+
+普通换脸模型和独立 HQ 检查点不需要重新训练或绑定。可选 `--hq` 参数直接在导出图内连接两个网络：
+
+```bash
+python -m swapface.export swapface --checkpoint /path/to/inswapper.pth --hq /path/to/hq.pth
+python -m swapface.export all --checkpoint /path/to/inswapper.pth --hq /path/to/hq.pth
+python -m swapface.export split --checkpoint /path/to/inswapper.pth --hq /path/to/hq.pth
+```
+
+合并后的换脸 ONNX 接口仍为 `faces` + `identity`（split 客户端为 `identity_condition`）→ `swapped_faces`。图像输入、输出都是 HQ 的输出分辨率（例如 512×512）；图内把原始脸缩至 InSwapper 的分辨率，再将换脸结果和原始高清脸输入 HQRefiner。Split 只在 client.onnx 中融合 HQ，服务端身份映射、condition_width 和配对标识不变。原始 Generator / HQ 权重文件保持独立。
+
+本地视频预览可直接挂载 HQ 权重：
+
+```bash
+python -m swapface.swapper --model /path/to/inswapper.pth --hq /path/to/hq.pth --video input.mp4 --identity src.jpg
+python -m swapface.swapper --model /path/to/combined.onnx --video input.mp4 --identity src.jpg
+```
+
+也可把独立 HQ checkpoint 挂载到普通换脸 ONNX；已融合 HQ 的 ONNX 不应重复挂载。未指定 HQ 时行为和原先一致。启用 HQ 时对齐裁剪直接使用最终高清分辨率，掩码和逆仿射使用高清结果；不是将低清裁剪放大冒充原始高清脸。

@@ -22,7 +22,10 @@ class FiLM(nn.Module):
         nn.init.zeros_(self.linear.bias[channels:])
 
     def forward(self, x: Tensor, id_feat: Tensor) -> Tensor:
-        gamma, beta = self.linear(id_feat).chunk(2, dim=1)
+        gamma_beta = self.linear(id_feat)
+        channels = self.linear.out_features // 2
+        # 静态 Slice 与 chunk 等价，避免无优化 ONNX 导出 CPU-only SplitToSequence。
+        gamma, beta = gamma_beta[:, :channels], gamma_beta[:, channels:]
         return x * gamma[:, :, None, None] + beta[:, :, None, None]
 
 

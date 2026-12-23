@@ -3,10 +3,12 @@
 from pathlib import Path
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
+import torch.nn.functional as F
 
 from misc.face_alignment import FFHQ_TO_ARCFACE_112_AFFINE_512
 from misc.models.id_encoder import IDEncoderProvider, get_alignment_template
+from models.hq_refiner import HQRefiner
 from models.networks import Generator
 
 from .contracts import CHECKPOINT_VERSION
@@ -20,6 +22,8 @@ def load_generator(checkpoint_path: str | Path) -> tuple[Generator, IDEncoderPro
         raise ValueError("checkpoint 缺少 version") from error
     if version != CHECKPOINT_VERSION:
         raise ValueError(f"仅支持当前 train.py 保存的 v{CHECKPOINT_VERSION} checkpoint")
+    if checkpoint.get("net_g", {}).get("network_cfg", {}).get("type") == "hq_refiner":
+        raise ValueError("HQRefiner checkpoint requires load_hq_refiner")
     try:
         provider = IDEncoderProvider[checkpoint["identity_encoders"]["generator"]]
     except (KeyError, TypeError) as error:
@@ -45,6 +49,48 @@ def load_generator(checkpoint_path: str | Path) -> tuple[Generator, IDEncoderPro
         raise ValueError(f"checkpoint.step 必须是正整数：{completed_step!r}")
     model.face_alignment = face_alignment
     return model.eval(), provider, completed_step
+
+
+def load_hq_refiner(checkpoint_path: str | Path) -> tuple[HQRefiner, int]:
+    """读取独立 HQRefiner EMA；不读取训练配置中的 InSwapper 路径。"""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if checkpoint.get("version") != CHECKPOINT_VERSION:
+        raise ValueError(f"仅支持当前 v{CHECKPOINT_VERSION} checkpoint")
+    config = checkpoint["net_g"]["network_cfg"]
+    if config.get("type") != "hq_refiner":
+        raise ValueError("not an HQRefiner checkpoint")
+    alignment = checkpoint.get("face_alignment")
+    if alignment not in ("ffhq", "arcface"):
+        raise ValueError("invalid HQRefiner face_alignment")
+    step = checkpoint.get("step")
+    if type(step) is not int or step <= 0:
+        raise ValueError("checkpoint.step must be positive")
+    model = HQRefiner(**{key: value for key, value in config.items() if key != "type"})
+    model.load_state_dict(checkpoint["net_g"]["state_dict"], strict=True)
+    model.face_alignment = alignment
+    return model.eval(), step
+
+
+def validate_hq_attachment(hq: HQRefiner, generator_resolution: int, face_alignment: str) -> None:
+    if hq.input_resolution != generator_resolution:
+        raise ValueError("HQRefiner input_resolution must match Generator output resolution")
+    if hq.face_alignment != face_alignment:
+        raise ValueError("HQRefiner and Generator face_alignment must match")
+
+
+class HQPipeline(nn.Module):
+    """仅用于部署的组合模型，两个训练模型仍独立保存。"""
+
+    def __init__(self, generator: nn.Module, hq: HQRefiner) -> None:
+        super().__init__()
+        self.generator = generator
+        self.hq = hq
+
+    def forward(self, original: Tensor, identity: Tensor) -> Tensor:
+        low_resolution = self.hq.input_resolution
+        low = F.interpolate(original, size=(low_resolution, low_resolution), mode="bilinear", align_corners=False)
+        swapped = self.generator(low, identity)
+        return self.hq(swapped, original)
 
 
 def get_arcface_alignment_template(output_size: int, device: torch.device) -> Tensor:

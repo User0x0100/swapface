@@ -35,6 +35,7 @@ from misc.models.face_mask import FaceMasker
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 from models.discriminator import FIRMinibatchStdDiscriminator, UNetDiscriminatorSN, build_discriminator
 from models.discriminator.upfirdn2d import initialize_upfirdn2d
+from models.hq_refiner import HQRefiner
 from models.networks import Generator
 
 from .config import load_train_config, resolve_train_config
@@ -54,6 +55,7 @@ from .experiment import (
     update_run_train_options,
     write_latest,
 )
+from .inference import load_generator
 from .occlusion import OcclusionAugmentor, gate_identity_gradient
 from .r1_matmul import make_r1_matmul_discriminator
 
@@ -258,7 +260,7 @@ def print_mapping(title: str, mapping: Mapping[Any, Any], indent: int = 0) -> No
 def _validate_checkpoint_identity_providers(
     checkpoint: Mapping[str, Any],
     *,
-    generator_provider: str,
+    generator_provider: str | None,
     identity_loss_provider: str,
     checkpoint_mode: Literal["resume", "branch"],
 ) -> None:
@@ -266,7 +268,7 @@ def _validate_checkpoint_identity_providers(
     if checkpoint_mode != "resume":
         return
     providers = checkpoint["identity_encoders"]
-    if providers["generator"] != generator_provider:
+    if generator_provider is not None and providers["generator"] != generator_provider:
         raise ValueError("checkpoint generator identity provider mismatch")
     if providers["identity_loss"] != identity_loss_provider:
         raise ValueError("checkpoint identity loss provider mismatch")
@@ -323,8 +325,12 @@ class Trainer:
         discriminator_cfg = dict(config["discriminator"])
         loss_cfg = config["loss"]
         data_cfg = config["data"]
-        self.img_resolution = generator_cfg["img_resolution"]
+        hq_cfg = config.get("hq")
+        self.hq_training = hq_cfg is not None
+        hq_model_cfg = {k: v for k, v in hq_cfg.items() if k != "inswapper_checkpoint"} if self.hq_training else None
+        self.img_resolution = hq_cfg["img_resolution"] if self.hq_training else generator_cfg["img_resolution"]
         self.face_alignment = data_cfg["alignment"]
+        self.frozen_inswapper = None
         self.batch_size = train_cfg["batch_size"]
         self.log_interval = train_cfg["log_interval"]
         self.sample_save_every = train_cfg["sample_save_every"]
@@ -364,7 +370,11 @@ class Trainer:
                     raise ValueError("checkpoint version mismatch")
                 if checkpoint.get("face_alignment") != self.face_alignment:
                     raise ValueError("checkpoint alignment mismatch")
-                if _canonical_generator_config(checkpoint["net_g"]["network_cfg"]) != _canonical_generator_config(generator_cfg):
+                saved_cfg = checkpoint["net_g"]["network_cfg"]
+                if self.hq_training:
+                    if saved_cfg != {"type": "hq_refiner", **hq_model_cfg}:
+                        raise ValueError("checkpoint HQRefiner architecture mismatch")
+                elif _canonical_generator_config(saved_cfg) != _canonical_generator_config(generator_cfg):
                     raise ValueError("checkpoint Generator architecture mismatch")
                 prior = _require_training_config(checkpoint)
                 saved_precision = prior["precision"]
@@ -372,7 +382,7 @@ class Trainer:
                     raise ValueError("checkpoint precision mismatch")
                 _validate_checkpoint_identity_providers(
                     checkpoint,
-                    generator_provider=config["identity"]["provider"],
+                    generator_provider=None if self.hq_training else config["identity"]["provider"],
                     identity_loss_provider=loss_cfg["identity"]["provider"],
                     checkpoint_mode=checkpoint_mode,
                 )
@@ -386,7 +396,22 @@ class Trainer:
             else:
                 self._completed_step = _branch_checkpoint_step(checkpoint) if start_step is None else start_step
 
-        self.net_g = Generator(**generator_cfg).to(self.device).train()
+        if self.hq_training:
+            # InSwapper 仅用于训练样本生成，绝不注册到 net_g 或其 EMA。
+            base, provider, _ = load_generator(hq_cfg["inswapper_checkpoint"])
+            if base.type != "inswapper":
+                raise ValueError("hq.inswapper_checkpoint must contain InSwapper")
+            if base.img_resolution != hq_cfg["input_resolution"]:
+                raise ValueError("InSwapper output resolution must match HQRefiner input_resolution")
+            if base.face_alignment != self.face_alignment:
+                raise ValueError("InSwapper alignment must match data.alignment")
+            self.frozen_inswapper = base.to(self.device).eval().requires_grad_(False)
+            self.generator_id_encoder_provider = provider
+        else:
+            self.generator_id_encoder_provider = IDEncoderProvider[config["identity"]["provider"]]
+
+        # net_g 是公共训练槽位；HQ 模式直接容纳 HQRefiner，不包装在 Generator 中。
+        self.net_g = (HQRefiner(**hq_model_cfg) if self.hq_training else Generator(**generator_cfg)).to(self.device).train()
         self.net_d = build_discriminator(discriminator_cfg).to(self.device).train()
         self.branch_discriminator_state: Literal["inherit", "reset"] | None = None
         if checkpoint is not None:
@@ -440,11 +465,10 @@ class Trainer:
             self.lr_scheduler_d = CosineAnnealingLR(self.optim_d, T_max=schedule["discriminator"]["t_max"], eta_min=opt["discriminator"]["lr"] * schedule["discriminator"]["min_lr_ratio"])
             if state is not None: self.lr_scheduler_d.load_state_dict(state["lr_scheduler_d"])
 
-        self.generator_id_encoder_provider = IDEncoderProvider[config["identity"]["provider"]]
         self.identity_loss_provider = IDEncoderProvider[loss_cfg["identity"]["provider"]]
         self.reuse_generator_identity_for_source = self.identity_loss_provider is self.generator_id_encoder_provider
         self.reconstruction_scope = loss_cfg["reconstruction"]["scope"]
-        self.mask_enabled = generator_cfg["type"] == "stylegan2" and generator_cfg["mask_enabled"]
+        self.mask_enabled = not self.hq_training and generator_cfg["type"] == "stylegan2" and generator_cfg["mask_enabled"]
         self.mask_weight = loss_cfg.get("mask", {}).get("weight", 0.0)
         self.enable_mask_loss = self.mask_enabled and self.mask_weight > 0
         self.enable_l1_loss = loss_cfg["l1"]["enable"]
@@ -506,7 +530,7 @@ class Trainer:
                                                 center_y_range_pct=occlusion["center_y_range_pct"], rotation_range_deg=occlusion["rotation_range_deg"])
         if compile_module:
             initialize_upfirdn2d()
-            self.train_g = _compile_training_callable(self.net_g.core, compile_mode)
+            self.train_g = _compile_training_callable(self.net_g if self.hq_training else self.net_g.core, compile_mode)
             self.train_d = _compile_training_callable(self.net_d, compile_mode)
             self.generator_id_encoder_forward = _compile_training_callable(self.generator_id_encoder, compile_mode)
             self.identity_embeddings_forward = _compile_training_callable(self.id_loss.extract_identity_embeddings, compile_mode)
@@ -516,7 +540,7 @@ class Trainer:
                 self.smirk_loss_forward = _compile_training_callable(self.smirk_loss.forward_components, compile_mode)
             if self.enable_vgg_loss: self.vgg_loss_forward = _compile_training_callable(self.vgg_loss, compile_mode)
         else:
-            self.train_g = self.net_g.core
+            self.train_g = self.net_g if self.hq_training else self.net_g.core
             self.train_d = self.net_d
             self.generator_id_encoder_forward = self.generator_id_encoder
             self.identity_embeddings_forward = self.id_loss.extract_identity_embeddings
@@ -715,7 +739,8 @@ class Trainer:
             "step": self.completed_step,
             "face_alignment": self.face_alignment,
             "run": {"id": self.run_id, "config_sha256": self.resolved_config_sha256},
-            "identity_encoders": {"generator": self.generator_id_encoder_provider.name, "identity_loss": self.identity_loss_provider.name},
+            "identity_encoders": ({"identity_loss": self.identity_loss_provider.name} if self.hq_training else
+                                  {"generator": self.generator_id_encoder_provider.name, "identity_loss": self.identity_loss_provider.name}),
             "training_config": self.training_config,
             "net_g": {"network_cfg": self.net_g_ema.network_cfg, "state_dict": self.net_g_ema.state_dict()},
             "net_d": {"network_cfg": self.net_d.network_cfg, "state_dict": self.net_d.state_dict()},
@@ -818,6 +843,21 @@ class Trainer:
         return src, dst, canonical, theta_restore, same_mask, identity_faces, gate, weights, mask_teacher
 
     @torch.no_grad()
+    def _hq_input(self, target: Tensor, id_vectors: Tensor) -> Tensor:
+        # 与训练中的 InSwapper core 使用同一缩放语义；不建立反向图。
+        return self.frozen_inswapper.core(target, id_vectors)
+
+    def _generate_training(self, dst: Tensor, id_vectors: Tensor, hq_input: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor | None]:
+        if self.hq_training:
+            if hq_input is None:
+                raise RuntimeError("missing HQRefiner training input")
+            return self.train_g(hq_input, dst), dst, None
+        if self.mask_enabled:
+            return self.train_g(dst, id_vectors, return_resize_in=True, return_mask_logits=True)
+        generated, target = self.train_g(dst, id_vectors, return_resize_in=True)
+        return generated, target, None
+
+    @torch.no_grad()
     def _save_sample(self, sample_reference: tuple[Tensor, ...], current_batch: tuple[Tensor, ...],
                      sample_gate: Tensor | None = None, current_gate: Tensor | None = None,
                      sample_weights: Tensor | None = None, current_weights: Tensor | None = None) -> None:
@@ -830,7 +870,11 @@ class Trainer:
         with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
             id_vectors = self.generator_id_encoder_forward(identity_faces)
             source_embeddings = id_vectors if self.reuse_generator_identity_for_source else self.identity_embeddings_forward(identity_faces)
-            if self.mask_enabled:
+            hq_input = None
+            if self.hq_training:
+                hq_input = self._hq_input(dst, id_vectors)
+                generated, mask = self.net_g_ema(hq_input, dst), None
+            elif self.mask_enabled:
                 generated, mask = self.net_g_ema(dst, id_vectors, return_mask=True)
             else:
                 generated = self.net_g_ema(dst, id_vectors)
@@ -838,6 +882,8 @@ class Trainer:
             id_input = self.prepare_identity_encoder_faces(generated, theta if self.geometry_augmentation_enabled else None)
             rows = [("SOURCE / SRC", src), ("TARGET / DST", dst), ("OUTPUT", generated), ("DST CANONICAL", canonical),
                     ("ID INPUT", NF.interpolate(id_input, size=generated.shape[-2:], mode="bilinear", align_corners=False))]
+            if hq_input is not None:
+                rows.insert(2, ("HQ INPUT / LR", NF.interpolate(hq_input, size=generated.shape[-2:], mode="bilinear", align_corners=False)))
             if mask is not None:
                 rows.append(("MASK", mask.mul(2).sub(1).expand(-1, 3, -1, -1)))
             grid = None
@@ -869,11 +915,8 @@ class Trainer:
                 self._step_in_progress = True
                 with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                     with torch.no_grad(): id_vectors = self.generator_id_encoder_forward(id_faces)
-                    if self.mask_enabled:
-                        generated, target, mask_logits = self.train_g(dst, id_vectors, return_resize_in=True, return_mask_logits=True)
-                    else:
-                        generated, target = self.train_g(dst, id_vectors, return_resize_in=True)
-                        mask_logits = None
+                    hq_input = self._hq_input(dst, id_vectors) if self.hq_training else None
+                    generated, target, mask_logits = self._generate_training(dst, id_vectors, hq_input)
                 self.net_d.requires_grad_(True)
                 self._update_discriminator(generated, target)
                 if self.use_cosine_lr_d: self.lr_scheduler_d.step()
@@ -887,10 +930,7 @@ class Trainer:
                     if retry:
                         self.optim_g.zero_grad(set_to_none=True)
                         with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
-                            if self.mask_enabled:
-                                generated, target, mask_logits = self.train_g(dst, id_vectors, return_resize_in=True, return_mask_logits=True)
-                            else:
-                                generated, target = self.train_g(dst, id_vectors, return_resize_in=True)
+                            generated, target, mask_logits = self._generate_training(dst, id_vectors, hq_input)
                     with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                         restore_grid = None
                         if self.geometry_augmentation_enabled and (self.enable_gaze_loss or self.enable_smirk_loss):

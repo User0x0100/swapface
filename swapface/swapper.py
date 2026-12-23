@@ -19,7 +19,8 @@ from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 from misc.models.retinaface import RetinaFace, extract_landmarks
 
 from .contracts import ONNX_CONTRACT
-from .inference import get_arcface_alignment_template, get_ffhq_alignment_template, load_generator
+from .inference import (get_arcface_alignment_template, get_ffhq_alignment_template, load_generator,
+                        load_hq_refiner, validate_hq_attachment)
 
 
 def _configure_swapper_runtime() -> None:
@@ -33,7 +34,7 @@ def _configure_swapper_runtime() -> None:
 
 
 class SwapFace:
-    def __init__(self, model_path: str, device: str = "cuda") -> None:
+    def __init__(self, model_path: str, device: str = "cuda", *, hq_checkpoint: str | Path | None = None) -> None:
         if not Path(model_path).is_file():
             raise FileNotFoundError(model_path)
         self.device = torch.device(device)
@@ -47,6 +48,8 @@ class SwapFace:
                 # Turing 等设备的软件 BF16 模拟比 FP32 更慢，仅启用原生 BF16。
                 self.bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
         self.is_onnx = str(model_path).lower().endswith(".onnx")
+        self.hq = None
+        self.has_fused_hq = False
 
         if self.is_onnx:
             import onnxruntime as ort
@@ -72,6 +75,9 @@ class SwapFace:
                 ]
             self.ort_session = ort.InferenceSession(str(model_path), providers=providers, sess_options=sess_options)
             metadata = self.ort_session.get_modelmeta().custom_metadata_map
+            self.has_fused_hq = metadata.get("swapface.hq.enabled") == "true"
+            if self.has_fused_hq and hq_checkpoint is not None:
+                raise ValueError("ONNX already contains HQRefiner; do not attach it again")
             self.face_alignment = metadata.get("swapface.face_alignment")
             if self.face_alignment not in ("ffhq", "arcface"):
                 raise ValueError(f"ONNX 对齐类型无效：{self.face_alignment!r}")
@@ -107,6 +113,14 @@ class SwapFace:
             self.img_resolution = net_g.network_cfg["img_resolution"]
             self.net_g = net_g.to(self.device).eval()
             self.face_alignment = net_g.face_alignment
+
+        self.generator_resolution = self.img_resolution
+        if hq_checkpoint is not None:
+            hq, hq_step = load_hq_refiner(hq_checkpoint)
+            validate_hq_attachment(hq, self.generator_resolution, self.face_alignment)
+            self.hq = hq.to(self.device).eval()
+            self.img_resolution = hq.img_resolution
+            print(f"Attached HQRefiner step={hq_step}: {self.generator_resolution} -> {self.img_resolution}")
 
         print(f"Loaded step={self.training_step}, provider={self.id_encoder_provider.name}, alignment={self.face_alignment.upper()}")
         self.face_detector = RetinaFace(input_range=ImageInputRange.ZERO_TO_255).to(self.device).eval()
@@ -158,6 +172,15 @@ class SwapFace:
         identity_embedding = identity_embedding.to(device=self.device, dtype=torch.float32)
         if faces.size(0) == 0:
             return faces
+        if self.hq is not None:
+            resolution = self.generator_resolution
+            low = NF.interpolate(faces, size=(resolution, resolution), mode="bilinear", align_corners=False)
+            swapped = self._swap_base_faces(low, identity_embedding)
+            with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.bf16):
+                return self.hq(swapped, faces).float()
+        return self._swap_base_faces(faces, identity_embedding)
+
+    def _swap_base_faces(self, faces: Tensor, identity_embedding: Tensor) -> Tensor:
         if not self.is_onnx:
             identity_batch = identity_embedding.expand(faces.size(0), -1)
             with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.bf16):
@@ -402,6 +425,7 @@ def main() -> None:
     _configure_swapper_runtime()
     parser = argparse.ArgumentParser(description="使用当前 checkpoint 或配套 ONNX 预览视频换脸")
     parser.add_argument("--model", required=True, help="当前训练 checkpoint，或当前 export.py 导出的 ONNX")
+    parser.add_argument("--hq", "--hq-model", "--hq-checkpoint", dest="hq_checkpoint", help="可选独立 HQRefiner checkpoint；已合并 HQ 的 ONNX 不需要指定")
     parser.add_argument("--video", required=True)
     parser.add_argument("--identity", required=True)
     parser.add_argument("--device", default="cuda")
@@ -411,7 +435,7 @@ def main() -> None:
     parser.add_argument("--profile", action="store_true", help="输出各阶段耗时；GPU 同步可能降低吞吐")
     parser.add_argument("--full-resolution-detection", action="store_true", help="按原视频分辨率检测，保留原有检测精度；默认大帧使用检测器原生缩放")
     args = parser.parse_args()
-    SwapFace(args.model, device=args.device).swap_video(
+    SwapFace(args.model, device=args.device, hq_checkpoint=args.hq_checkpoint).swap_video(
         args.video,
         args.identity,
         batch_size=args.batch_size,
