@@ -176,6 +176,7 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
         assert (run / "samples/step_000000001.png").is_file()
         path = run / "checkpoints/step_000000001.pth"
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        assert checkpoint["training_config"] == {"semantics_version": 25, "precision": "fp32"}
         assert isinstance(trainer.net_g, HQRefiner)
         assert isinstance(frozen, Generator)
         assert checkpoint["net_g"]["network_cfg"] == {"type": "hq_refiner", **{k: v for k, v in resolved["hq"].items() if k != "inswapper_checkpoint"}}
@@ -364,24 +365,17 @@ def test_hq_native_identity_alignment(alignment):
         assert image.grad is not None and image.grad.abs().sum() > 0
 
 
-def test_antialias_training_semantics_version():
-    from swapface.train import _require_training_config, TRAINING_SEMANTICS_VERSION, HQ_TRAINING_SEMANTICS_VERSION
-    checkpoint = {"net_g": {"network_cfg": {"type": "hq_refiner"}},
-                  "training_config": {"semantics_version": TRAINING_SEMANTICS_VERSION, "precision": "fp32"}}
-    with pytest.raises(ValueError, match="Branch"):
-        _require_training_config(checkpoint)
-    for old_version in (25, 26, 27, 28, 29):
-        checkpoint["training_config"]["semantics_version"] = old_version
-        with pytest.raises(ValueError, match="Branch"):
+@pytest.mark.parametrize("network_type", ["inswapper", "stylegan2", "hq_refiner"])
+def test_antialias_preserves_training_semantics_version(network_type):
+    from swapface.train import _require_training_config, TRAINING_SEMANTICS_VERSION
+    assert TRAINING_SEMANTICS_VERSION == 25
+    checkpoint = {"net_g": {"network_cfg": {"type": network_type}},
+                  "training_config": {"semantics_version": 25, "precision": "fp32"}}
+    assert _require_training_config(checkpoint) == checkpoint["training_config"]
+    for other_version in (24, 30, 31):
+        checkpoint["training_config"]["semantics_version"] = other_version
+        with pytest.raises(ValueError, match="训练语义版本不匹配"):
             _require_training_config(checkpoint)
-    checkpoint["training_config"]["semantics_version"] = HQ_TRAINING_SEMANTICS_VERSION
-    assert _require_training_config(checkpoint) == checkpoint["training_config"]
-    checkpoint["net_g"]["network_cfg"]["type"] = "inswapper"
-    checkpoint["training_config"]["semantics_version"] = 25
-    with pytest.raises(ValueError, match="Branch"):
-        _require_training_config(checkpoint)
-    checkpoint["training_config"]["semantics_version"] = TRAINING_SEMANTICS_VERSION
-    assert _require_training_config(checkpoint) == checkpoint["training_config"]
 
 
 def make_hq(path):

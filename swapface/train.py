@@ -78,9 +78,8 @@ DEFAULT_RUNS_ROOT = PROJECT_ROOT / "experiments" / "runs"
 MAX_AMP_OVERFLOW_RETRIES = 16
 MAX_PENDING_LOG_COPIES = 16
 _LOG = logging.getLogger(__name__)
-# 固定分辨率损失启用自适应抗混叠；HQ 监督可见 RGB，旧训练状态必须 Branch。
-TRAINING_SEMANTICS_VERSION = 30
-HQ_TRAINING_SEMANTICS_VERSION = 31
+# 普通 Generator 与 HQ 共用既有训练协议；损失和采样优化不改变 Resume 版本。
+TRAINING_SEMANTICS_VERSION = 25
 SAMPLE_LABEL_WIDTH = 300
 SAMPLE_GRID_PADDING = 2
 # 默认保留原有逐损失亮度归一化；改为 "shared" 可直观比较同 stage 各梯度图的绝对强度。
@@ -241,13 +240,8 @@ def _require_training_config(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
     semantics_version = training_config["semantics_version"]
     if not isinstance(semantics_version, int) or isinstance(semantics_version, bool):
         raise TypeError("checkpoint.training_config.semantics_version 必须为 int")
-    net_g = checkpoint.get("net_g", {})
-    network_cfg = net_g.get("network_cfg", {}) if isinstance(net_g, Mapping) else {}
-    expected_version = (HQ_TRAINING_SEMANTICS_VERSION
-                        if isinstance(network_cfg, Mapping) and network_cfg.get("type") == "hq_refiner"
-                        else TRAINING_SEMANTICS_VERSION)
-    if semantics_version != expected_version:
-        raise ValueError(f"训练语义版本不匹配：checkpoint={semantics_version}, current={expected_version}；请使用 Branch")
+    if semantics_version != TRAINING_SEMANTICS_VERSION:
+        raise ValueError(f"训练语义版本不匹配：checkpoint={semantics_version}, current={TRAINING_SEMANTICS_VERSION}")
 
     precision = training_config["precision"]
     if not isinstance(precision, str):
@@ -374,7 +368,7 @@ class Trainer:
         self.precision = req
         self.amp_dtype = {"fp32": None, "fp16": torch.float16, "bf16": torch.bfloat16}[req]
         self.amp_enabled = self.amp_dtype is not None
-        self.training_config = {"semantics_version": HQ_TRAINING_SEMANTICS_VERSION if self.hq_training else TRAINING_SEMANTICS_VERSION, "precision": req}
+        self.training_config = {"semantics_version": TRAINING_SEMANTICS_VERSION, "precision": req}
 
         if checkpoint_mode not in ("resume", "branch"):
             raise ValueError("checkpoint_mode must be resume or branch")
