@@ -14,7 +14,7 @@ from PIL import Image
 
 from .config import DEFAULT_DATA_CONFIG, resolve_train_config
 from .dataloader import TrainingDataLoader
-from .dataloader_common import ImagePairSampler, ImageSource
+from .dataloader_common import ImagePairSampler, ImageSource, read_pair_with_retry
 from .experiment import config_sha256, create_run
 from .train import _load_run_config
 from misc.face_alignment import make_ffhq_to_arcface_112_grid, ffhq_to_arcface_112
@@ -116,7 +116,7 @@ def main():
         # Exercise DALI Python source without importing the unavailable CUDA-only SDK.
         source_tree=ast.parse(Path(__file__).with_name('dataloader_dali.py').read_text())
         source_node=next(n for n in source_tree.body if isinstance(n,ast.ClassDef) and n.name=='_RandomImagePairSource')
-        namespace: dict[str, Any] = {'np':np,'ndarray':np.ndarray,'os':os,'Sequence':Sequence,'Any':Any,'ImageSource':ImageSource,'ImagePairSampler':ImagePairSampler}
+        namespace: dict[str, Any] = {'np':np,'ndarray':np.ndarray,'os':os,'Sequence':Sequence,'Any':Any,'ImageSource':ImageSource,'ImagePairSampler':ImagePairSampler,'read_pair_with_retry':read_pair_with_retry}
         exec(compile(ast.Module(body=[source_node],type_ignores=[]),'<DALI source>','exec'),namespace)
         source_type=namespace['_RandomImagePairSource']
         dali=source_type([(arc,0.0,'arcface','flat')],[dst],0.0)

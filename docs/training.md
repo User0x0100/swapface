@@ -22,7 +22,7 @@
 - `[optimizer.generator]`、`[optimizer.discriminator]`：两组 Adam 的学习率，`betas=(0,0.99)`，融合优化器。
 - `[scheduler.generator]`、`[scheduler.discriminator]`：各自的 `none/cosine` 调度。
 - `[discriminator]`：只有一个全分辨率判别器，支持 `FIR_MINIBATCH_STD/INSTANCE_NORM_RESIDUAL/UNET`。UNET 的 R1 强制关闭。
-- `[loss.*]`：只有一套 `gan/identity/r1/wfm/gaze/smirk/reconstruction/l1/vgg`。只有 StyleGAN2 能配置 `[loss.mask]`。`reconstruction.scope` 为 `same` 或 `all`；L1/VGG 使用此范围约束。
+- `[loss.*]`：只有一套 `gan/identity/r1/wfm/gaze/smirk/reconstruction/l1/vgg`。只有 StyleGAN2 能配置 `[loss.mask]`。`reconstruction.scope` 为 `same` 或 `all`；普通 Generator 的 L1/VGG 使用此范围约束；HQ 始终使用全部样本。
 - `[identity]`：生成器 Source 身份编码器；`[loss.identity]` 指定独立损失教师，二者可选相同以重用特征。
 
 训练一步：数据加载及增强 → Generator 身份特征 → 生成最终 RGB（可含 Mask Logits）→ 单判别器更新（lazy R1）→ 单组 Generator Loss / backward → EMA / scheduler → 日志/预览/检查点。SMIRK、Gaze、VGG、ID 梯度筛选等逻辑保留。
@@ -45,7 +45,7 @@
 
 派生新 run：`uv run python -m swapface.train --branch-from <model.pth> --config experiments/train.toml [--step N] [--reset-discriminator]`
 
-Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=9`（全局格式版本递增，旧 v8 检查点需使用旧版代码推理或显式 Branch）、`TRAINING_SEMANTICS_VERSION=25`。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
+Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=9`（全局格式版本递增，旧 v8 检查点需使用旧版代码推理或显式 Branch）、普通 Generator 使用 `TRAINING_SEMANTICS_VERSION=30`，HQ 使用独立训练语义版本 31；旧训练状态须通过 Branch 切换抗混叠采样及新损失，权重格式不变。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
 
 预览：`python -m swapface.swapper --model <step.pth> --video <video> --identity <image>`；直接运行完整 Generator，不再提供中间分辨率模式。
 
@@ -208,6 +208,8 @@ experiments/
 训练 Run 使用 `.run.lock` 防止并发 Resume 同一目录；创建新 Run 时自动分配唯一名称。
 梯度热力图的 `RMS/STR/DIR/EFF` 度量来自生成图像空间而非参数空间；R1 不参与图像梯度可视化。
 
+身份损失的预测分支和 HQ 原始换脸结果的 ID 参考分支采用 FP32 仿射超采样 + 面积平均，直接生成 ArcFace-112。按配置上限确定静态网格密度；按每个样本的真实源像素足迹决定是否面积采样，未缩小者保持单点双线性，不误模糊。数据加载的源身份条件保留原有裁剪（Native/DALI、推理均不改），避免改变冻结 InSwapper 的身份输入分布。SMIRK、DINOv2 及身份编码器内部缩放启用抗混叠；Gaze 原有抗混叠保持。几何恢复直接采样到不超过原始分辨率的最大启用运动教师输入尺寸（Gaze 448、SMIRK 224），参考图使用匹配的恒等面积网格，采样密度至少覆盖恒等缩放的源像素足迹；两者同时启用时共用 448，再由 SMIRK 缩放至 224。避免恢复完整高分辨率后再次缩放。预览与训练使用同一比较路径。裁剪外、门控、阈值和特征网络自身仍可能产生合理零梯度。固定 112 输入 ONNX、推理输出、模型权重格式不变。
+
 ## 恢复、派生与状态管理
 
 - `--resume experiments/runs/<run-id>`：继续该 Run 最新正式 checkpoint，并读取冻结的 `config.resolved.json`；必要时验证并修复 `latest`。传入历史 checkpoint 会被拒绝。
@@ -339,12 +341,13 @@ max_ch = 128
 img_resolution = 512
 
 [loss.reconstruction]
-scope = "same"
+# HQ 模式始终使用全部样本，此设置仅影响普通 Generator。
+scope = "all"
 ```
 
 冻结的 InSwapper EMA 在 eval/no_grad 下产生低分辨率结果，使用其自身记录的身份编码器（而非 `identity.provider`）及匹配的数据对齐标准。独立 HQRefiner 接收两个 RGB 张量：低分辨率换脸结果和原始目标面部；双线性重采样在 HQRefiner 内部完成，两图拼接为六通道，随后通过原版 U-Net 结构生成高清输出。仅 HQRefiner 和当前判别器参与优化和保存。
 
-复用现有训练数据、损失、AMP、torch.compile、EMA、日志、预览与 Run 管理。建议继续使用现有同身份/异身份混合采样：建议设置 L1/VGG 仅用于同身份重建，否则高清目标的身份会污染换脸结果；异身份样本的身份约束有助于避免 HQ 直接复制目标脸。HQ 预览额外显示低清换脸输入。
+复用现有训练数据、AMP、torch.compile、EMA、日志、预览与 Run 管理。设 X 为冻结 InSwapper 原始低清输出，Y 为 HQ 高清输出。HQ 的 L1、VGG 先将 Y、X 裁剪到显示值域 [-1,1]，再以 FP32 面积平均下采样后的 D(clamp(Y)) 和 clamp(X) 为比较对象，不使用高清原始目标脸作为重建真值。ID 直接使用原始分辨率的 Y 和 X，分别裁剪到显示值域并以其对应的采样网格执行相同的 ArcFace-112 对齐及几何恢复，再比较身份特征；不先将 Y 下采样到 X 的分辨率，也不使用 SRC identity embedding 直接监督 HQ。ID 阈值和空间梯度门控仍按配置生效（门控在高清输出梯度空间执行）。L1/VGG 始终对全部样本取均值，同身份与跨身份均可，`same_prob` 仅改变采样比例。Gaussian blur 按低清分辨率计算。GAN/R1 仍在高清空间执行；其他可选损失的监督目标不变，采样采用上述抗混叠路径。HQ 预览与梯度热力图使用相同的比较路径，低清参考先裁剪再放大显示。额外的 `hq_range_loss = mean(relu(abs(Y)-1))`（固定系数 1）使越界像素仍有直接回归梯度，训练及热力图一致；没有硬投影，也不修改模型输出或推理结构。VGG 配置在启动时按最深池化层校验实际损失分辨率。低清一致性由损失驱动，并不保证高清高频身份细节完全一致。
 
 `hq.inswapper_checkpoint` 仅存在于 Run 训练配置，不进入 HQRefiner 网络配置、EMA 权重或导出文件。保存的 HQRefiner 可与其他输入尺寸及 RGB/对齐规范一致的 InSwapper 配合，无来源模型版本或哈希绑定。更换训练样本生成器可通过 `--branch-from` 新建 Run，沿用原有 Resume 冻结配置约定。
 

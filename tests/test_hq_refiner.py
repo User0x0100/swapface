@@ -122,7 +122,7 @@ class SyntheticLoader:
     def next(self):
         batch = torch.rand(self.batch_size, 3, self.resolution, self.resolution, device=self.device) * 2 - 1
         theta = torch.eye(2, 3, device=self.device).unsqueeze(0).expand(self.batch_size, -1, -1)
-        same = torch.ones(self.batch_size, dtype=torch.bool, device=self.device)
+        same = torch.zeros(self.batch_size, dtype=torch.bool, device=self.device)
         identity = F.interpolate(batch, size=112, mode="bilinear", align_corners=False)
         return batch, batch, batch, theta, same, identity
 
@@ -134,11 +134,26 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
     monkeypatch.setattr("swapface.train.TrainingDataLoader", SyntheticLoader)
     base_path = tmp_path / "base.pth"
     base = make_base(base_path)
-    resolved = resolve_train_config(config(base_path))
+    class SyntheticVGG(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+
+        def forward(self, x, target):
+            assert x.shape == target.shape and x.shape[-2:] == (16, 16)
+            return (x - target).square().flatten(1).mean(1)
+
+    monkeypatch.setattr("swapface.train.VGGPerceptualLoss", SyntheticVGG)
+    raw = config(base_path)
+    raw["data"]["sampling"]["same_prob"] = 0.0
+    raw["loss"]["vgg"]["enable"] = True
+    raw["loss"]["l1"]["gaussian_blur"] = 8
+    resolved = resolve_train_config(raw)
     run = tmp_path / "run"
     run.mkdir()
     trainer = Trainer(resolved, run_dir=run, run_id="test", resolved_config_sha256=config_sha256(resolved))
     try:
+        assert trainer.loss_resolution == 16 and trainer.img_resolution == 32
+        assert trainer.reconstruction_scope == "all"
         before = copy.deepcopy(trainer.net_g.state_dict())
         frozen = trainer.frozen_inswapper
         assert not frozen.training and all(not p.requires_grad for p in frozen.parameters())
@@ -193,6 +208,180 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
             torch.testing.assert_close(value.cpu(), checkpoint["training_state"]["net_g"][key])
     finally:
         branched.close_logs()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required by Trainer")
+def test_hq_reference_sampling_and_visible_preview(tmp_path, monkeypatch):
+    import swapface.train as train_module
+
+    monkeypatch.setattr(train_module, "IDEncoder", SyntheticEncoder)
+    monkeypatch.setattr("losses.identity.IDEncoder", SyntheticEncoder)
+    monkeypatch.setattr(train_module, "TrainingDataLoader", SyntheticLoader)
+    monkeypatch.setattr(train_module.L2CSNet, "INPUT_SIZE", 14)  # 32/14 == 512/224
+    monkeypatch.setattr(train_module, "GazeLoss", lambda **kwargs: nn.MSELoss())
+    base_path = tmp_path / "base.pth"
+    make_base(base_path)
+    raw = config(base_path)
+    raw["loss"]["gaze"]["enable"] = True
+    raw["data"]["augmentation"]["scale_factor_range"] = [.4, .4]
+    resolved = resolve_train_config(raw)
+    run = tmp_path / "run"
+    run.mkdir()
+    trainer = Trainer(resolved, run_dir=run, run_id="test", resolved_config_sha256=config_sha256(resolved))
+    try:
+        assert trainer.geometry_restore_samples == 1
+        assert trainer.geometry_reference_grid.shape == (2, 42, 42, 2)
+        v = torch.arange(32, device=trainer.device)
+        checker = (((v[:, None] + v[None, :]) % 2).float() * 2 - 1)[None, None].expand(2, 3, -1, -1)
+        ref = trainer._geometry_reference(checker)
+        point = F.interpolate(checker, (14, 14), mode="bilinear", align_corners=False)
+        assert ref.square().mean() < point.square().mean() * .01
+
+        low = torch.full((2, 3, 16, 16), .2, device=trainer.device)
+        low[:, :, :, ::2] = 1.4
+        monkeypatch.setattr(trainer, "_hq_input", lambda *args: low)
+        captured = {}
+        original_row = train_module._sample_row_bgr
+
+        def capture(images, label, nrow):
+            if label == "HQ INPUT / LR":
+                captured[label] = images.detach().clone()
+            return original_row(images, label, nrow)
+
+        monkeypatch.setattr(train_module, "_sample_row_bgr", capture)
+        batch = trainer._next_training_batch()
+        trainer._save_sample(tuple(x[:1] for x in batch[:6]), batch[:6],
+                             batch[6][:1] if batch[6] is not None else None, batch[6],
+                             batch[7][:1] if batch[7] is not None else None, batch[7])
+        expected = F.interpolate(low.clamp(-1, 1), (32, 32), mode="bilinear", align_corners=False)
+        torch.testing.assert_close(captured["HQ INPUT / LR"], expected)
+        assert not torch.allclose(F.interpolate(low, (32, 32), mode="bilinear", align_corners=False).clamp(-1, 1), expected)
+    finally:
+        trainer.close_logs()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hq_loss_and_preview_use_correct_native_resolutions(monkeypatch, dtype):
+    from losses.identity import IdentityLoss
+    from swapface.occlusion import gate_identity_gradient
+
+    torch.manual_seed(75)
+    trainer = Trainer.__new__(Trainer)
+    trainer.net_d = nn.Identity()
+    trainer.train_d = trainer.net_d
+    trainer.gan_loss = lambda score: 0.125 * score.mean()
+    trainer.enable_wfm_loss = trainer.enable_mask_loss = False
+    trainer.enable_gaze_loss = trainer.enable_smirk_loss = False
+    trainer.enable_vgg_loss = trainer.enable_l1_loss = True
+    trainer.geometry_augmentation_enabled = True
+    trainer.reconstruction_scope = "all"
+    trainer.reuse_generator_identity_for_source = True
+    # Synthetic ID preprocessing uses its own resampling independently of L1/VGG.
+    id_input_sizes = []
+    def prepare(x, theta_restore=None):
+        id_input_sizes.append(tuple(x.shape[-2:]))
+        return F.interpolate(x.float(), size=(6, 6), mode="bilinear", align_corners=False)
+    trainer.prepare_identity_encoder_faces = prepare
+    trainer.identity_embeddings_forward = lambda x: x.flatten(1)
+
+    # Use actual cosine criterion without loading a pretrained encoder.
+    trainer.id_loss = IdentityLoss.__new__(IdentityLoss)
+    nn.Module.__init__(trainer.id_loss)
+    trainer.id_loss.min_similarity = None
+    trainer.id_loss.weight = 2.0
+    trainer.id_loss.reduction = "mean"
+    trainer.vgg_loss_forward = lambda x, y: (x - y).square().flatten(1).mean(1)
+    trainer.l1_loss = lambda x, y: (x - y).abs()
+    metrics = {}
+    trainer.log = lambda name, value: metrics.update({name: value})
+    y = torch.randn(2, 3, 8, 8).to(dtype)
+    x = torch.randn(2, 3, 4, 4, requires_grad=True).to(dtype)
+    high = y.clone()  # copying original HR must not satisfy LR reconstruction
+    same = torch.zeros(2, dtype=torch.bool)  # only cross-identity samples
+    theta = torch.eye(2, 3).expand(2, -1, -1)
+    gate = torch.ones(2, 1, 8, 8)
+    gate[:, :, :2, :2] = 0
+    reference = trainer._reference_identity(torch.zeros(2, 48), torch.zeros_like(x), x, theta)
+    assert not reference.requires_grad
+    torch.testing.assert_close(reference, F.interpolate(x.detach().float().clamp(-1., 1.), size=(6, 6), mode="bilinear", align_corners=False).flatten(1))
+    assert id_input_sizes == [(4, 4)]
+    # Compare the actual loss and per-branch preview gradients against independent math.
+    fake = y.detach().float().requires_grad_(True)
+    low = F.avg_pool2d(fake.clamp(-1., 1.), 2)
+    native_id = F.interpolate(gate_identity_gradient(fake.clamp(-1., 1.), gate), size=(6, 6), mode="bilinear", align_corners=False)
+    expected = {
+        "gan_loss": 0.125 * fake.mean(),
+        "id_loss": 2 * (1 - F.cosine_similarity(native_id.flatten(1), reference, dim=1)).mean(),
+        "vgg_loss": (low - x.detach().float().clamp(-1., 1.)).square().mean(),
+        "l1_loss": (low - x.detach().float().clamp(-1., 1.)).abs().mean(),
+        "hq_range_loss": (fake.abs() - 1.).clamp_min(0.).mean(),
+    }
+    actual = trainer._generator_loss(fake, high, high, theta, same, reference,
+                                     None, gate, None, None, hq_input=x)
+    assert id_input_sizes == [(4, 4), (8, 8)]
+    for name, value in expected.items():
+        torch.testing.assert_close(metrics[name], value)
+    torch.testing.assert_close(actual, sum(expected.values()))
+    assert all(metrics[name].item() > 0 for name in ("id_loss", "vgg_loss", "l1_loss"))
+    captured = {}
+    def capture(rows, gradients, **kwargs):
+        captured.update({name: grad for (name, _), grad in zip(rows, gradients, strict=True)})
+        return rows
+    monkeypatch.setattr("swapface.train._format_sample_gradient_rows", capture)
+    with torch.no_grad():
+        trainer._sample_grad_maps(y, high, high, theta, same, reference,
+                                  None, gate, None, None, hq_input=x)
+    assert id_input_sizes == [(4, 4), (8, 8), (8, 8)]
+    for name, value in expected.items():
+        grad, = torch.autograd.grad(value, fake, retain_graph=True)
+        torch.testing.assert_close(captured[name.removesuffix("_loss").upper() + " GRAD"], grad)
+        assert grad.shape == fake.shape
+    assert captured["ID GRAD"][:, :, :2, :2].count_nonzero() == 0
+    assert captured["L1 GRAD"][:, :, :2, :2].count_nonzero() > 0
+
+
+@pytest.mark.parametrize("alignment", ["ffhq", "arcface"])
+def test_hq_native_identity_alignment(alignment):
+    from misc.face_alignment import (make_arcface128_to_arcface112_grid, make_ffhq_to_arcface_112_grid,
+                                     arcface_to_identity_112, ffhq_to_arcface_112, transform_sampling_grid)
+    trainer = Trainer.__new__(Trainer)
+    trainer.face_alignment = alignment
+    trainer.img_resolution, trainer.loss_resolution = 512, 128
+    device = torch.device("cpu")
+    make_grid = make_arcface128_to_arcface112_grid if alignment == "arcface" else make_ffhq_to_arcface_112_grid
+    trainer.arcface_identity_grid = trainer.identity_encoder_grid = make_grid(512, 2, device, max_scale=1.25)
+    trainer.hq_identity_reference_grid = make_grid(128, 2, device, max_scale=1.25)
+    theta = torch.tensor([[[.9, 0., .04], [0., .9, -.03]]]).expand(2, -1, -1)
+    for size in (512, 128):
+        image = torch.rand(2, 3, size, size, requires_grad=True)
+        grid = make_grid(size, 2, device, max_scale=1.25)
+        expected = (arcface_to_identity_112(image, grid, theta) if alignment == "arcface" else
+                    ffhq_to_arcface_112(image, transform_sampling_grid(grid, theta), padding_mode="reflection"))
+        actual = trainer.prepare_identity_encoder_faces(image, theta)
+        torch.testing.assert_close(actual, expected)
+        assert actual.shape == (2, 3, 112, 112)
+        actual.square().mean().backward()
+        assert image.grad is not None and image.grad.abs().sum() > 0
+
+
+def test_antialias_training_semantics_version():
+    from swapface.train import _require_training_config, TRAINING_SEMANTICS_VERSION, HQ_TRAINING_SEMANTICS_VERSION
+    checkpoint = {"net_g": {"network_cfg": {"type": "hq_refiner"}},
+                  "training_config": {"semantics_version": TRAINING_SEMANTICS_VERSION, "precision": "fp32"}}
+    with pytest.raises(ValueError, match="Branch"):
+        _require_training_config(checkpoint)
+    for old_version in (25, 26, 27, 28, 29):
+        checkpoint["training_config"]["semantics_version"] = old_version
+        with pytest.raises(ValueError, match="Branch"):
+            _require_training_config(checkpoint)
+    checkpoint["training_config"]["semantics_version"] = HQ_TRAINING_SEMANTICS_VERSION
+    assert _require_training_config(checkpoint) == checkpoint["training_config"]
+    checkpoint["net_g"]["network_cfg"]["type"] = "inswapper"
+    checkpoint["training_config"]["semantics_version"] = 25
+    with pytest.raises(ValueError, match="Branch"):
+        _require_training_config(checkpoint)
+    checkpoint["training_config"]["semantics_version"] = TRAINING_SEMANTICS_VERSION
+    assert _require_training_config(checkpoint) == checkpoint["training_config"]
 
 
 def make_hq(path):
@@ -315,3 +504,30 @@ def test_split_client_combines_hq_but_keeps_identity_contract(tmp_path, monkeypa
     condition = server_session.run(None, {"faces": id_faces.permute(0,2,3,1).contiguous().numpy()})[0]
     y = client_session.run(None, {"faces": faces.permute(0,2,3,1).contiguous().numpy(), "identity_condition": condition})[0]
     torch.testing.assert_close(torch.from_numpy(y).permute(0,3,1,2), expected, atol=2e-5, rtol=2e-4)
+
+
+def test_hq_vgg_validates_low_resolution(tmp_path):
+    raw = config(tmp_path / "base.pth")
+    raw["loss"]["vgg"] = {"enable": True, "weights": {"pool5": 1.0}}
+    with pytest.raises(ValueError, match="loss.vgg requires resolution >= 32, got 16"):
+        resolve_train_config(raw)
+    raw["loss"]["vgg"]["weights"] = {"relu5_4": 1.0}
+    assert resolve_train_config(raw)["loss"]["vgg"]["enable"]
+    raw["loss"]["vgg"]["weights"] = {"unknown": 1.0}
+    with pytest.raises(ValueError, match="unknown VGG19"):
+        resolve_train_config(raw)
+
+
+def test_hq_visible_consistency_and_saturation_gradient():
+    fake = torch.tensor([[[[1.4, .2], [1.4, .2]]]], requires_grad=True)
+    low = torch.tensor([[[[.8]]]])
+    assert F.interpolate(fake, size=(1, 1), mode="area").item() == pytest.approx(.8)
+    visible = Trainer._hq_downsample(fake, low)
+    assert visible.item() == pytest.approx(.6)
+    loss = (visible - low).abs().mean()
+    assert loss.item() == pytest.approx(.2)
+    g, = torch.autograd.grad(Trainer._hq_range_loss(fake), fake)
+    assert g[0, 0, 0, 0] > 0 and g[0, 0, 0, 1] == 0
+    negative = (-fake.detach()).requires_grad_()
+    g, = torch.autograd.grad(Trainer._hq_range_loss(negative), negative)
+    assert g[0, 0, 0, 0] < 0

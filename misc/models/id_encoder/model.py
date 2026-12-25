@@ -116,7 +116,8 @@ class IDEncoder(nn.Module):
         """
 
         if x.shape[2:] != ID_ENCODER_INPUT_SIZE:
-            x = F.interpolate(x, ID_ENCODER_INPUT_SIZE, mode="bilinear", align_corners=False)
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                x = F.interpolate(x.float(), ID_ENCODER_INPUT_SIZE, mode="bilinear", align_corners=False, antialias=True)
         x = x.clamp(-1.0, 1.0)
         input_mean = self.input_mean
         input_std = self.input_std

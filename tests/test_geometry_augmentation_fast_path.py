@@ -24,7 +24,7 @@ def test_identity_geometry_requires_all_ranges():
 @pytest.mark.parametrize("resolution", [64, 128])
 def test_identity_encoder_crop_without_geometry_restore(alignment: str, resolution: int):
     trainer = Trainer.__new__(Trainer)
-    trainer.img_resolution = resolution
+    trainer.img_resolution = trainer.loss_resolution = resolution
     trainer.face_alignment = alignment
     trainer.identity_encoder_grid = make_ffhq_to_arcface_112_grid(resolution, 2, torch.device("cpu"))
     trainer.arcface_identity_grid = make_arcface128_to_arcface112_grid(resolution, 2, torch.device("cpu"))

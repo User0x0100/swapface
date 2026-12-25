@@ -103,8 +103,9 @@ class DINOv2PerceptualLoss(nn.Module):
 
         返回:
             各配置块的加权损失之和。"""
-        prediction = F.interpolate(prediction, size=(224, 224), mode="bilinear", align_corners=False)
-        target = F.interpolate(target, size=(224, 224), mode="bilinear", align_corners=False)
+        with torch.autocast(device_type=prediction.device.type, enabled=False):
+            prediction = F.interpolate(prediction.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
+            target = F.interpolate(target.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
 
         match self.input_range:
             case ImageInputRange.MINUS_ONE_TO_ONE:

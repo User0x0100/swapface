@@ -1,4 +1,4 @@
-from math import ceil
+from math import ceil, hypot
 from pathlib import Path
 from typing import overload
 
@@ -36,11 +36,17 @@ def ffhq_to_arcface_affine(input_size: int, output_size: int) -> tuple[tuple[flo
     )
 
 
-def _fixed_alignment_grid(affine: Tensor, input_size: int, output_size: int, batch_size: int) -> Tensor:
+def _fixed_alignment_grid(affine: Tensor, input_size: int, output_size: int, batch_size: int, *, samples: int = 1) -> Tensor:
     if batch_size <= 0:
         raise ValueError("batch_size 必须为正数")
     theta = affine_to_grid_theta(affine, (input_size, input_size), output_size, align_corners=False)
-    return F.affine_grid(theta.expand(batch_size, -1, -1), (batch_size, 3, output_size, output_size), align_corners=False)
+    # Keep the original output coordinates; only the subpixel lattice changes.
+    sample_size = output_size * samples
+    if samples > 1:
+        # All fixed subpixel lattices are identical; broadcast one allocation.
+        grid = F.affine_grid(theta, (1, 3, sample_size, sample_size), align_corners=False)
+        return grid.expand(batch_size, -1, -1, -1)
+    return F.affine_grid(theta.expand(batch_size, -1, -1), (batch_size, 3, sample_size, sample_size), align_corners=False)
 
 
 def make_ffhq_to_arcface_grid(input_size: int, output_size: int, batch_size: int, device: torch.device) -> Tensor:
@@ -49,13 +55,20 @@ def make_ffhq_to_arcface_grid(input_size: int, output_size: int, batch_size: int
     return _fixed_alignment_grid(affine, input_size, output_size, batch_size)
 
 
-def make_ffhq_to_arcface_112_grid(input_size: int, batch_size: int, device: torch.device) -> Tensor:
-    """身份模型始终使用 ArcFace-112；不能复用生成模型的 ArcFace-128 映射。"""
+def make_ffhq_to_arcface_112_grid(input_size: int, batch_size: int, device: torch.device, *,
+                                  max_scale: float | None = None) -> Tensor:
+    """身份模型使用 ArcFace-112；训练传 max_scale 构造抗混叠子像素网格。
+
+    max_scale=None 保留既有单点网格及推理几何 API。
+    """
     if input_size <= 0:
         raise ValueError("input_size 必须为正数")
     affine = torch.tensor(FFHQ_TO_ARCFACE_112_AFFINE_512, device=device, dtype=torch.float32)
     affine[:, :2] *= 512.0 / input_size
-    return _fixed_alignment_grid(affine, input_size, 112, batch_size)
+    # Source-pixel footprint per destination pixel, including later geometry restoration.
+    a, b, _ = FFHQ_TO_ARCFACE_112_AFFINE_512[0]
+    samples = 1 if max_scale is None else max(1, ceil(input_size / (512.0 * hypot(a, b)) * max_scale))
+    return _fixed_alignment_grid(affine, input_size, 112, batch_size, samples=samples)
 
 
 def make_arcface112_to_arcface128_grid(input_size: int, output_size: int, batch_size: int, device: torch.device) -> Tensor:
@@ -70,8 +83,9 @@ def make_arcface112_to_arcface128_grid(input_size: int, output_size: int, batch_
     return _fixed_alignment_grid(affine, input_size, output_size, batch_size)
 
 
-def make_arcface128_to_arcface112_grid(input_size: int, batch_size: int, device: torch.device) -> Tensor:
-    """ArcFace-128 模板 Generator 输出 -> ArcFace-112 身份 teacher 裁剪。"""
+def make_arcface128_to_arcface112_grid(input_size: int, batch_size: int, device: torch.device, *,
+                                      max_scale: float | None = None) -> Tensor:
+    """ArcFace-128 Generator 输出 -> ArcFace-112 teacher；max_scale 启用超采样。"""
     if input_size <= 0:
         raise ValueError("input_size 必须为正数")
     scale = 128.0 / input_size
@@ -79,7 +93,8 @@ def make_arcface128_to_arcface112_grid(input_size: int, batch_size: int, device:
         ((scale, 0.0, -8.0), (0.0, scale, 0.0)),
         device=device, dtype=torch.float32,
     )
-    return _fixed_alignment_grid(affine, input_size, 112, batch_size)
+    samples = 1 if max_scale is None else max(1, ceil(input_size / 128.0 * max_scale))
+    return _fixed_alignment_grid(affine, input_size, 112, batch_size, samples=samples)
 
 
 def transform_sampling_grid(grid: Tensor, theta: Tensor) -> Tensor:
@@ -112,23 +127,77 @@ def arcface_to_identity_112(images: Tensor, grid: Tensor, theta_restore: Tensor 
     return ffhq_to_arcface_112(images, grid, padding_mode="reflection" if theta_restore is not None else "border")
 
 
+def _area_grid_centers(grid: Tensor, samples: int) -> Tensor:
+    # The lattice is affine: opposite corners average to the pixel center.
+    return (grid[:, ::samples, ::samples] + grid[:, samples - 1::samples, samples - 1::samples]) * 0.5
+
+
+def _area_grid_minifies(grid: Tensor, input_size: tuple[int, int], samples: int) -> Tensor:
+    # Measure actual source pixels per destination pixel, per batch element.
+    # Use the entire affine span rather than adjacent coordinates for precision.
+    h, w = input_size
+    pixel_scale = grid.new_tensor((w * 0.5, h * 0.5))
+    dx = (grid[:, 0, -1] - grid[:, 0, 0]) * pixel_scale * (samples / (grid.shape[2] - 1))
+    dy = (grid[:, -1, 0] - grid[:, 0, 0]) * pixel_scale * (samples / (grid.shape[1] - 1))
+    return (dx.square().sum(-1).maximum(dy.square().sum(-1)) > 1.000002)
+
+
+def make_adaptive_area_grid(theta: Tensor, input_size: tuple[int, int],
+                            output_size: tuple[int, int], samples: int) -> Tensor:
+    """Build an owned affine lattice, collapsing non-minifying samples in place."""
+    height, width = output_size
+    with torch.amp.autocast(device_type=theta.device.type, enabled=False):
+        grid = F.affine_grid(theta.float(), (theta.shape[0], 3, height * samples, width * samples), align_corners=False)
+        if samples > 1:
+            center = _area_grid_centers(grid, samples)
+            point_weight = (~_area_grid_minifies(grid, input_size, samples)).float()
+            # No second full lattice or second grid_sample; theta is fixed data geometry.
+            grid.view(theta.shape[0], height, samples, width, samples, 2).lerp_(
+                center[:, :, None, :, None, :], point_weight[:, None, None, None, None, None])
+        return grid
+
+
+def sample_affine_area(images: Tensor, grid: Tensor, output_size: tuple[int, int], *,
+                       padding_mode: str = "border", adaptive: bool = True) -> Tensor:
+    """Integrate source footprints only for actual minification; preserve point sampling otherwise.
+
+    The static maximum lattice bounds allocation without GPU-to-CPU synchronization.
+    Grids returned by make_adaptive_area_grid have already collapsed point samples.
+    """
+    height, width = output_size
+    samples = grid.shape[1] // height
+    if samples < 1 or grid.shape[1:3] != (height * samples, width * samples):
+        raise ValueError(f"sampling lattice must be an integer multiple of {output_size}")
+    with torch.amp.autocast(device_type=images.device.type, enabled=False):
+        source, grid = images.float(), grid.float()
+        result = F.grid_sample(source, grid, mode="bilinear", padding_mode=padding_mode, align_corners=False)
+        if samples == 1:
+            return result
+        area = result.reshape(*result.shape[:2], height, samples, width, samples).mean(dim=(3, 5))
+        if not adaptive:
+            return area
+        # Identity grids may be shared/cached: never mutate them.
+        center = F.grid_sample(source, _area_grid_centers(grid, samples), mode="bilinear",
+                               padding_mode=padding_mode, align_corners=False)
+        minifies = _area_grid_minifies(grid, tuple(images.shape[-2:]), samples)
+        return torch.where(minifies[:, None, None, None], area, center)
+
+
 def ffhq_to_arcface_112(images: Tensor, grid: Tensor, *, padding_mode: str = "border") -> Tensor:
     """使用预计算网格将 FFHQ aligned 方形图像映射到 112x112 canonical 坐标系。"""
     if images.ndim != 4:
         raise ValueError(f"images must be NCHW, got shape={tuple(images.shape)}")
     if images.shape[2] != images.shape[3]:
         raise ValueError(f"FFHQ aligned input must be square, got {images.shape[2]}x{images.shape[3]}")
-    if grid.ndim != 4 or grid.shape[0] != images.shape[0] or grid.shape[1:] != (112, 112, 2):
-        raise ValueError(f"grid shape 必须为 ({images.shape[0]}, 112, 112, 2)，实际为 {tuple(grid.shape)}")
+    if (grid.ndim != 4 or grid.shape[0] != images.shape[0] or grid.shape[-1] != 2
+            or grid.shape[1] != grid.shape[2] or grid.shape[1] < 112 or grid.shape[1] % 112):
+        raise ValueError(f"grid shape 必须为 ({images.shape[0]}, 112*k, 112*k, 2)，实际为 {tuple(grid.shape)}")
     if grid.device != images.device:
         raise ValueError(f"grid 与 images 必须位于同一 device：{grid.device} != {images.device}")
     if padding_mode not in {"zeros", "border", "reflection"}:
         raise ValueError(f"不支持的 padding_mode：{padding_mode}")
 
-    # grid_sample 要求 input/grid dtype 一致；固定几何网格保留 FP32 精度。
-    # 即使外层训练启用了 BF16 autocast，这一步也显式以 FP32 执行。
-    with torch.amp.autocast(device_type=images.device.type, enabled=False):
-        return F.grid_sample(images.float(), grid, mode="bilinear", padding_mode=padding_mode, align_corners=False)
+    return sample_affine_area(images, grid, (112, 112), padding_mode=padding_mode)
 
 
 def center_crop_and_resize(images: Tensor, crop_fraction: float = 0.102) -> Tensor:

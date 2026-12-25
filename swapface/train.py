@@ -2,6 +2,7 @@ import argparse
 import copy
 import hashlib
 import logging
+from math import ceil
 import os
 import signal
 import sys
@@ -35,9 +36,10 @@ from losses import (
     make_l1_loss,
     r1_reg_loss,
 )
-from misc.face_alignment import arcface_to_identity_112, ffhq_to_arcface_112, make_arcface128_to_arcface112_grid, make_ffhq_to_arcface_112_grid, transform_sampling_grid
+from misc.face_alignment import arcface_to_identity_112, ffhq_to_arcface_112, make_arcface128_to_arcface112_grid, make_ffhq_to_arcface_112_grid, make_adaptive_area_grid, sample_affine_area, transform_sampling_grid
 from misc.models.face_mask import FaceMasker
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
+from misc.models.l2cs import L2CSNet
 from models.discriminator import FIRMinibatchStdDiscriminator, UNetDiscriminatorSN, build_discriminator
 from models.discriminator.upfirdn2d import initialize_upfirdn2d
 from models.hq_refiner import HQRefiner
@@ -76,8 +78,9 @@ DEFAULT_RUNS_ROOT = PROJECT_ROOT / "experiments" / "runs"
 MAX_AMP_OVERFLOW_RETRIES = 16
 MAX_PENDING_LOG_COPIES = 16
 _LOG = logging.getLogger(__name__)
-# ArcFace 输入由两级缩放/仿射改为原图直接抗混叠采样，不能静默 resume 旧预处理状态。
-TRAINING_SEMANTICS_VERSION = 25
+# 固定分辨率损失启用自适应抗混叠；HQ 监督可见 RGB，旧训练状态必须 Branch。
+TRAINING_SEMANTICS_VERSION = 30
+HQ_TRAINING_SEMANTICS_VERSION = 31
 SAMPLE_LABEL_WIDTH = 300
 SAMPLE_GRID_PADDING = 2
 # 默认保留原有逐损失亮度归一化；改为 "shared" 可直观比较同 stage 各梯度图的绝对强度。
@@ -238,8 +241,13 @@ def _require_training_config(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
     semantics_version = training_config["semantics_version"]
     if not isinstance(semantics_version, int) or isinstance(semantics_version, bool):
         raise TypeError("checkpoint.training_config.semantics_version 必须为 int")
-    if semantics_version != TRAINING_SEMANTICS_VERSION:
-        raise ValueError(f"训练语义版本不匹配：checkpoint={semantics_version}, current={TRAINING_SEMANTICS_VERSION}")
+    net_g = checkpoint.get("net_g", {})
+    network_cfg = net_g.get("network_cfg", {}) if isinstance(net_g, Mapping) else {}
+    expected_version = (HQ_TRAINING_SEMANTICS_VERSION
+                        if isinstance(network_cfg, Mapping) and network_cfg.get("type") == "hq_refiner"
+                        else TRAINING_SEMANTICS_VERSION)
+    if semantics_version != expected_version:
+        raise ValueError(f"训练语义版本不匹配：checkpoint={semantics_version}, current={expected_version}；请使用 Branch")
 
     precision = training_config["precision"]
     if not isinstance(precision, str):
@@ -342,6 +350,7 @@ class Trainer:
         self.hq_training = hq_cfg is not None
         hq_model_cfg = {k: v for k, v in hq_cfg.items() if k != "inswapper_checkpoint"} if self.hq_training else None
         self.img_resolution = hq_cfg["img_resolution"] if self.hq_training else generator_cfg["img_resolution"]
+        self.loss_resolution = hq_cfg["input_resolution"] if self.hq_training else self.img_resolution
         self.face_alignment = data_cfg["alignment"]
         self.frozen_inswapper = None
         self.batch_size = train_cfg["batch_size"]
@@ -365,7 +374,7 @@ class Trainer:
         self.precision = req
         self.amp_dtype = {"fp32": None, "fp16": torch.float16, "bf16": torch.bfloat16}[req]
         self.amp_enabled = self.amp_dtype is not None
-        self.training_config = {"semantics_version": TRAINING_SEMANTICS_VERSION, "precision": req}
+        self.training_config = {"semantics_version": HQ_TRAINING_SEMANTICS_VERSION if self.hq_training else TRAINING_SEMANTICS_VERSION, "precision": req}
 
         if checkpoint_mode not in ("resume", "branch"):
             raise ValueError("checkpoint_mode must be resume or branch")
@@ -480,7 +489,7 @@ class Trainer:
 
         self.identity_loss_provider = IDEncoderProvider[loss_cfg["identity"]["provider"]]
         self.reuse_generator_identity_for_source = self.identity_loss_provider is self.generator_id_encoder_provider
-        self.reconstruction_scope = loss_cfg["reconstruction"]["scope"]
+        self.reconstruction_scope = "all" if self.hq_training else loss_cfg["reconstruction"]["scope"]
         self.mask_enabled = not self.hq_training and generator_cfg["type"] == "stylegan2" and generator_cfg["mask_enabled"]
         self.mask_weight = loss_cfg.get("mask", {}).get("weight", 0.0)
         self.enable_mask_loss = self.mask_enabled and self.mask_weight > 0
@@ -508,12 +517,26 @@ class Trainer:
         self.id_loss = IdentityLoss(weight=loss_cfg["identity"]["weight"], provider=self.identity_loss_provider,
                                     min_similarity=loss_cfg["identity"].get("min_similarity"),
                                     transition_width=loss_cfg["identity"].get("transition_width", .03)).to(self.device)
-        self.identity_encoder_grid = make_ffhq_to_arcface_112_grid(self.img_resolution, self.batch_size, self.device)
+        augmentation = data_cfg["augmentation"]
+        max_restore_scale = augmentation["scale_factor_range"][1]
+        # Restore directly at the largest active motion teacher resolution, never
+        # materialize a full-resolution intermediate merely to downsample it again.
+        teacher_size = max(L2CSNet.INPUT_SIZE if self.enable_gaze_loss else 0,
+                           224 if self.enable_smirk_loss else 0)
+        self.geometry_loss_resolution = min(self.img_resolution, teacher_size) if teacher_size else self.img_resolution
+        self.geometry_restore_samples = max(1, ceil(max_restore_scale * self.img_resolution / self.geometry_loss_resolution))
         if self.face_alignment == "arcface":
-            self.arcface_identity_grid = make_arcface128_to_arcface112_grid(self.img_resolution, self.batch_size, self.device)
+            self.arcface_identity_grid = make_arcface128_to_arcface112_grid(
+                self.img_resolution, self.batch_size, self.device, max_scale=max_restore_scale)
+        else:
+            self.identity_encoder_grid = make_ffhq_to_arcface_112_grid(
+                self.img_resolution, self.batch_size, self.device, max_scale=max_restore_scale)
+        if self.hq_training:
+            make_grid = make_arcface128_to_arcface112_grid if self.face_alignment == "arcface" else make_ffhq_to_arcface_112_grid
+            self.hq_identity_reference_grid = make_grid(self.loss_resolution, self.batch_size, self.device, max_scale=max_restore_scale)
         if self.enable_l1_loss:
             l1 = loss_cfg["l1"]
-            self.l1_loss = (make_blurred_l1_loss(weight=l1["weight"], resolution=self.img_resolution, reduction="none", blur_divisor=l1["gaussian_blur"])
+            self.l1_loss = (make_blurred_l1_loss(weight=l1["weight"], resolution=self.loss_resolution, reduction="none", blur_divisor=l1["gaussian_blur"])
                             if l1["gaussian_blur"] else make_l1_loss(weight=l1["weight"], reduction="none"))
         if self.enable_gaze_loss:
             gaze = loss_cfg["gaze"]
@@ -529,8 +552,15 @@ class Trainer:
             self.face_parser = FaceMasker(mode="parsing").to(self.device).eval().requires_grad_(False)
         self.parsing_exclusion_indices = torch.tensor(self.excluded_parsing_labels, device=self.device, dtype=torch.long) if self.excluded_parsing_labels else None
 
-        augmentation = data_cfg["augmentation"]
         self.geometry_augmentation_enabled = not is_identity_geometry(tuple(augmentation["rotation_range"]), tuple(augmentation["scale_factor_range"]), tuple(augmentation["tx_range"]), tuple(augmentation["ty_range"]))
+        self.geometry_reference_grid = None
+        if self.geometry_augmentation_enabled and self.geometry_loss_resolution < self.img_resolution:
+            source_size = (self.img_resolution, self.img_resolution)
+            loss_size = (self.geometry_loss_resolution, self.geometry_loss_resolution)
+            theta = torch.eye(2, 3, device=self.device, dtype=torch.float32).unsqueeze(0)
+            # Canonical reference always has unit scale, even if every augmented sample is smaller.
+            reference_samples = max(self.geometry_restore_samples, ceil(self.img_resolution / self.geometry_loss_resolution))
+            self.geometry_reference_grid = make_adaptive_area_grid(theta, source_size, loss_size, reference_samples).expand(self.batch_size, -1, -1, -1)
         self.dataset = TrainingDataLoader(batch_size=self.batch_size, device=self.device, img_resolution=self.img_resolution,
                                           src=[(e["path"], e["adjustment"], e["alignment"], e.get("layout", "flat")) for e in data_cfg["src"]],
                                           dst=[(e["path"], e["adjustment"], e["alignment"], e.get("layout", "flat")) for e in data_cfg["dst"]],
@@ -630,11 +660,15 @@ class Trainer:
         self.log("id_gradient_scale_mean", (excess / criterion.transition_width).clamp(max=1).mean())
 
     def prepare_identity_encoder_faces(self, faces: Tensor, theta_restore: Tensor | None = None) -> Tensor:
-        if tuple(faces.shape[-2:]) != (self.img_resolution, self.img_resolution):
+        size = tuple(faces.shape[-2:])
+        if size == (self.img_resolution, self.img_resolution):
+            grid = self.arcface_identity_grid if self.face_alignment == "arcface" else self.identity_encoder_grid
+        elif size == (self.loss_resolution, self.loss_resolution):
+            grid = self.hq_identity_reference_grid
+        else:
             raise ValueError("identity face resolution mismatch")
         if self.face_alignment == "arcface":
-            return arcface_to_identity_112(faces, self.arcface_identity_grid, theta_restore)
-        grid = self.identity_encoder_grid
+            return arcface_to_identity_112(faces, grid, theta_restore)
         if theta_restore is not None:
             return ffhq_to_arcface_112(faces, transform_sampling_grid(grid, theta_restore), padding_mode="reflection")
         return ffhq_to_arcface_112(faces, grid)
@@ -682,21 +716,58 @@ class Trainer:
                     return
         raise FloatingPointError("Discriminator FP16 overflow retries exhausted")
 
+    def _make_geometry_restore_grid(self, theta: Tensor, dst: Tensor) -> Tensor:
+        size = (self.geometry_loss_resolution, self.geometry_loss_resolution)
+        return make_adaptive_area_grid(theta, tuple(dst.shape[-2:]), size, self.geometry_restore_samples)
+
+    def _geometry_reference(self, canonical: Tensor) -> Tensor:
+        if not self.geometry_augmentation_enabled:
+            return canonical
+        size = (self.geometry_loss_resolution, self.geometry_loss_resolution)
+        if tuple(canonical.shape[-2:]) == size:
+            return canonical
+        with autocast(device_type="cuda", enabled=False):
+            if self.geometry_reference_grid is None:
+                raise RuntimeError("missing geometry reference grid")
+            return sample_affine_area(canonical, self.geometry_reference_grid, size, padding_mode="reflection", adaptive=False)
+
     def _restore_for_geometry_loss(self, fake: Tensor, canonical_size: tuple[int, int], restore_grid: Tensor | None) -> Tensor:
         with autocast(device_type="cuda", enabled=False):
             result = fake.float()
-            if tuple(result.shape[-2:]) != canonical_size:
-                result = NF.interpolate(result, size=canonical_size, mode="bilinear", align_corners=False)
             if self.geometry_augmentation_enabled:
                 if restore_grid is None: raise RuntimeError("missing geometry restoration grid")
-                result = NF.grid_sample(result, restore_grid, mode="bilinear", padding_mode="reflection", align_corners=False)
+                # One affine resampling directly from the original generated image.
+                return sample_affine_area(result, restore_grid, canonical_size, padding_mode="reflection", adaptive=False)
+            if tuple(result.shape[-2:]) != canonical_size:
+                result = NF.interpolate(result, size=canonical_size, mode="bilinear", align_corners=False, antialias=True)
             return result
+
+    @staticmethod
+    def _hq_downsample(image: Tensor, hq_input: Tensor | None) -> Tensor:
+        if hq_input is None:
+            return image
+        # Compare displayed RGB: clamp before averaging, never after it.
+        return NF.interpolate(image.float().clamp(-1., 1.), size=hq_input.shape[-2:], mode="area")
+
+    @staticmethod
+    def _hq_range_loss(image: Tensor) -> Tensor:
+        # Explicit range penalty supplies gradients where visible RGB clamp cannot.
+        return (image.float().abs() - 1.).clamp_min(0.).mean()
+
+    @torch.no_grad()
+    def _reference_identity(self, id_vectors: Tensor, identity_faces: Tensor,
+                            hq_input: Tensor | None, theta_restore: Tensor | None) -> Tensor:
+        if hq_input is not None:
+            faces = self.prepare_identity_encoder_faces(hq_input.float().clamp(-1., 1.), theta_restore)
+            return self.identity_embeddings_forward(faces).detach().clone()
+        return id_vectors if self.reuse_generator_identity_for_source else self.identity_embeddings_forward(identity_faces)
 
     def _generator_loss(self, fake: Tensor, target: Tensor, canonical: Tensor, theta_restore: Tensor,
                         same_mask: Tensor, source_identity: Tensor, restore_grid: Tensor | None,
                         id_gate: Tensor | None, smirk_reference: dict[str, Tensor] | None,
                         smirk_sample_weights: Tensor | None,
-                        mask_logits: Tensor | None = None, mask_teacher: Tensor | None = None) -> Tensor:
+                        mask_logits: Tensor | None = None, mask_teacher: Tensor | None = None,
+                        *, hq_input: Tensor | None = None) -> Tensor:
         if self.enable_wfm_loss:
             score, fake_features = self.train_d(fake, False, True)
         else:
@@ -715,7 +786,10 @@ class Trainer:
             wfm = self.wfm_loss(fake_features, real_features)
             self.log("wfm_loss", wfm)
             total = total + wfm
-        identity_output = self.identity_embeddings_forward(self.prepare_identity_encoder_faces(gate_identity_gradient(fake, id_gate), theta_restore if self.geometry_augmentation_enabled else None))
+        # ID teacher normalization already maps either native resolution to ArcFace-112.
+        identity_output = self.identity_embeddings_forward(self.prepare_identity_encoder_faces(
+            gate_identity_gradient(fake.float().clamp(-1., 1.) if hq_input is not None else fake, id_gate),
+            theta_restore if self.geometry_augmentation_enabled else None))
         if self.id_loss.min_similarity is not None and (self.completed_step + 1) % self.log_interval == 0:
             id_loss, similarity = self.id_loss(identity_output, source_identity, return_similarity=True)
             self._log_identity_threshold_metrics(self.id_loss, similarity)
@@ -733,13 +807,20 @@ class Trainer:
                 smirk = self.smirk_loss_forward(restored, canonical, reference_features=smirk_reference, sample_weights=smirk_sample_weights)
                 for name, value in smirk.items(): self.log(f"smirk_{name}_loss", value)
                 if smirk: total = total + torch.stack(tuple(smirk.values())).sum()
+        if hq_input is not None:
+            range_loss = self._hq_range_loss(fake)
+            self.log("hq_range_loss", range_loss)
+            total = total + range_loss
+        if self.enable_vgg_loss or self.enable_l1_loss:
+            comparison = self._hq_downsample(fake, hq_input)
+            reference = hq_input.detach().float().clamp(-1., 1.) if hq_input is not None else target
         if self.enable_vgg_loss:
-            vgg_per_sample = self.vgg_loss_forward(fake, target)
+            vgg_per_sample = self.vgg_loss_forward(comparison, reference)
             vgg = _reduce_reconstruction_loss(vgg_per_sample, same_mask, self.reconstruction_scope)
             self.log("vgg_loss", vgg)
             total = total + vgg
         if self.enable_l1_loss:
-            l1_per_sample = self.l1_loss(fake, target).flatten(1).mean(dim=1)
+            l1_per_sample = self.l1_loss(comparison, reference).flatten(1).mean(dim=1)
             l1 = _reduce_reconstruction_loss(l1_per_sample, same_mask, self.reconstruction_scope)
             self.log("l1_loss", l1)
             total = total + l1
@@ -799,8 +880,10 @@ class Trainer:
     def _sample_grad_maps(self, generated: Tensor, target: Tensor, canonical: Tensor, theta_restore: Tensor | None,
                           same_mask: Tensor, source_identity: Tensor, restore_grid: Tensor | None,
                           gate: Tensor | None, smirk_reference: dict[str, Tensor] | None,
-                          weights: Tensor | None) -> list[tuple[str, Tensor]]:
+                          weights: Tensor | None, *, hq_input: Tensor | None = None) -> list[tuple[str, Tensor]]:
         rows: list[tuple[str, Tensor]] = []
+        # Preview gradients are not GradScaler-scaled; use FP32 for both modes.
+        leaf = generated.detach().float()
         grads: list[Tensor] = []
         def add(label: str, loss: Tensor, x: Tensor) -> None:
             heat, grad = self.loss_grad_map(loss, x)
@@ -810,42 +893,47 @@ class Trainer:
         self.net_d.eval()
         try:
             with torch.enable_grad():
-                x = generated.detach().requires_grad_(True)
+                x = leaf.detach().requires_grad_(True)
                 add("GAN GRAD", self.gan_loss(self.net_d(x)), x)
             if self.enable_wfm_loss:
                 with torch.enable_grad():
-                    x = generated.detach().requires_grad_(True)
+                    x = leaf.detach().requires_grad_(True)
                     _, features = self.net_d(x, False, True)
                     with torch.no_grad(): _, teacher_features = self.net_d(target, False, True)
                     add("WFM GRAD", self.wfm_loss(features, teacher_features), x)
         finally:
             self.net_d.train(was_training)
         with torch.enable_grad():
-            x = generated.detach().requires_grad_(True)
-            face = self.prepare_identity_encoder_faces(gate_identity_gradient(x, gate), theta_restore)
+            x = leaf.detach().requires_grad_(True)
+            face = self.prepare_identity_encoder_faces(gate_identity_gradient(x.clamp(-1., 1.) if hq_input is not None else x, gate), theta_restore)
             embeddings = self.identity_embeddings_forward(face)
             add("ID GRAD", self.id_loss(embeddings, source_identity.detach()), x)
         def restored(x: Tensor) -> Tensor:
             return self._restore_for_geometry_loss(x, tuple(canonical.shape[-2:]), restore_grid)
         if self.enable_gaze_loss:
             with torch.enable_grad():
-                x = generated.detach().requires_grad_(True)
+                x = leaf.detach().requires_grad_(True)
                 add("GAZE GRAD", self.gaze_loss_forward(restored(x), canonical), x)
         if self.enable_smirk_loss:
             # Preview uses eager autograd.grad, independently of the training CUDA graphs.
             with torch.enable_grad():
-                x = generated.detach().requires_grad_(True)
+                x = leaf.detach().requires_grad_(True)
                 components = self.smirk_loss.forward_components(restored(x), canonical, reference_features=smirk_reference, sample_weights=weights)
                 if components: add("SMIRK GRAD", torch.stack(tuple(components.values())).sum(), x)
+        if hq_input is not None:
+            with torch.enable_grad():
+                x = leaf.detach().requires_grad_(True)
+                add("HQ_RANGE GRAD", self._hq_range_loss(x), x)
+        reference = hq_input.detach().float().clamp(-1., 1.) if hq_input is not None else target
         if self.enable_vgg_loss:
             with torch.enable_grad():
-                x = generated.detach().requires_grad_(True)
-                value = _reduce_reconstruction_loss(self.vgg_loss_forward(x, target), same_mask, self.reconstruction_scope)
+                x = leaf.detach().requires_grad_(True)
+                value = _reduce_reconstruction_loss(self.vgg_loss_forward(self._hq_downsample(x, hq_input), reference), same_mask, self.reconstruction_scope)
                 add("VGG GRAD", value, x)
         if self.enable_l1_loss:
             with torch.enable_grad():
-                x = generated.detach().requires_grad_(True)
-                value = _reduce_reconstruction_loss(self.l1_loss(x, target).flatten(1).mean(dim=1), same_mask, self.reconstruction_scope)
+                x = leaf.detach().requires_grad_(True)
+                value = _reduce_reconstruction_loss(self.l1_loss(self._hq_downsample(x, hq_input), reference).flatten(1).mean(dim=1), same_mask, self.reconstruction_scope)
                 add("L1 GRAD", value, x)
         return _format_sample_gradient_rows(rows, grads, heatmap_scale=SAMPLE_GRADIENT_HEATMAP_SCALE)
 
@@ -898,7 +986,6 @@ class Trainer:
         weights = torch.cat((sample_weights.to(self.device), current_weights[:self.batch_size-half]), dim=0) if sample_weights is not None and current_weights is not None else None
         with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
             id_vectors = self.generator_id_encoder_forward(identity_faces)
-            source_embeddings = id_vectors if self.reuse_generator_identity_for_source else self.identity_embeddings_forward(identity_faces)
             hq_input = None
             if self.hq_training:
                 hq_input = self._hq_input(dst, id_vectors)
@@ -908,21 +995,23 @@ class Trainer:
             else:
                 generated = self.net_g_ema(dst, id_vectors)
                 mask = None
-            id_input = self.prepare_identity_encoder_faces(generated, theta if self.geometry_augmentation_enabled else None)
+            restore_theta = theta if self.geometry_augmentation_enabled else None
+            source_embeddings = self._reference_identity(id_vectors, identity_faces, hq_input, restore_theta)
+            id_input = self.prepare_identity_encoder_faces(generated.float().clamp(-1., 1.) if hq_input is not None else generated, restore_theta)
             rows = [("SOURCE / SRC", src), ("TARGET / DST", dst), ("OUTPUT", generated), ("DST CANONICAL", canonical),
                     ("ID INPUT", NF.interpolate(id_input, size=generated.shape[-2:], mode="bilinear", align_corners=False))]
             if hq_input is not None:
-                rows.insert(2, ("HQ INPUT / LR", NF.interpolate(hq_input, size=generated.shape[-2:], mode="bilinear", align_corners=False)))
+                rows.insert(2, ("HQ INPUT / LR", NF.interpolate(hq_input.float().clamp(-1., 1.), size=generated.shape[-2:], mode="bilinear", align_corners=False)))
             if mask is not None:
                 rows.append(("MASK", mask.mul(2).sub(1).expand(-1, 3, -1, -1)))
             grid = None
             if self.geometry_augmentation_enabled and (self.enable_gaze_loss or self.enable_smirk_loss):
-                with autocast(device_type="cuda", enabled=False):
-                    grid = NF.affine_grid(theta.float(), list(dst.shape), align_corners=False)
-            reference = self.smirk_loss.encode_reference(canonical) if self.enable_smirk_loss else None
-            rows.extend(self._sample_grad_maps(generated, dst, canonical,
+                grid = self._make_geometry_restore_grid(theta, dst)
+            geometry_reference = self._geometry_reference(canonical) if self.enable_gaze_loss or self.enable_smirk_loss else canonical
+            reference = self.smirk_loss.encode_reference(geometry_reference) if self.enable_smirk_loss else None
+            rows.extend(self._sample_grad_maps(generated, dst, geometry_reference,
                                                theta if self.geometry_augmentation_enabled else None,
-                                               same_mask, source_embeddings, grid, gate, reference, weights))
+                                               same_mask, source_embeddings, grid, gate, reference, weights, hq_input=hq_input))
             image = np.concatenate([_sample_row_bgr(value, label, self.batch_size) for label, value in rows], axis=0)
         self.io.submit_sample(self.completed_step, image)
 
@@ -954,8 +1043,9 @@ class Trainer:
                 self._update_discriminator(generated, target)
                 if self.use_cosine_lr_d: self.lr_scheduler_d.step()
                 with torch.no_grad(), autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
-                    source_identity = id_vectors if self.reuse_generator_identity_for_source else self.identity_embeddings_forward(id_faces)
-                smirk_reference = self.smirk_reference_forward(canonical) if self.enable_smirk_loss else None
+                    source_identity = self._reference_identity(id_vectors, id_faces, hq_input, theta if self.geometry_augmentation_enabled else None)
+                geometry_reference = self._geometry_reference(canonical) if self.enable_gaze_loss or self.enable_smirk_loss else canonical
+                smirk_reference = self.smirk_reference_forward(geometry_reference) if self.enable_smirk_loss else None
                 self.net_d.requires_grad_(False)
                 was_training = self.net_d.training
                 self.net_d.eval()
@@ -967,10 +1057,9 @@ class Trainer:
                     with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                         restore_grid = None
                         if self.geometry_augmentation_enabled and (self.enable_gaze_loss or self.enable_smirk_loss):
-                            with autocast(device_type="cuda", enabled=False):
-                                restore_grid = NF.affine_grid(theta.float(), list(dst.shape), align_corners=False)
-                        g_loss = self._generator_loss(generated, target, canonical, theta, same_mask, source_identity,
-                                                      restore_grid, gate, smirk_reference, weights, mask_logits, mask_teacher)
+                            restore_grid = self._make_geometry_restore_grid(theta, dst)
+                        g_loss = self._generator_loss(generated, target, geometry_reference, theta, same_mask, source_identity,
+                                                      restore_grid, gate, smirk_reference, weights, mask_logits, mask_teacher, hq_input=hq_input)
                     if _scaled_backward_step(g_loss, self.optim_g, self.scaler_g):
                         break
                 else:

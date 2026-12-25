@@ -7,6 +7,7 @@ from typing import Any
 
 from losses.functional import _gaussian_blur_parameters
 from losses.identity import MIN_IDENTITY_TRANSITION_WIDTH
+from losses.vgg import get_vgg_layer_names
 from misc.models.face_mask import FACE_PARSING_NUM_CLASSES
 from misc.models.id_encoder import IDEncoderProvider
 from models.discriminator import INSTANCE_NORM_RESIDUAL_MIN_RESOLUTION, DiscriminatorType
@@ -616,7 +617,18 @@ def resolve_train_config(config: dict[str, Any]) -> dict[str, Any]:
     loss = _normalize_loss(config, mask_enabled=hq is None and generator["type"] == "stylegan2" and generator["mask_enabled"])
     divisor = loss["l1"]["gaussian_blur"]
     if divisor:
-        _gaussian_blur_parameters(resolution, divisor)
+        _gaussian_blur_parameters(hq["input_resolution"] if hq is not None else resolution, divisor)
+    if loss["vgg"]["enable"]:
+        layers = get_vgg_layer_names("vgg19")
+        requested = loss["vgg"]["weights"]
+        unknown = set(requested) - set(layers)
+        if unknown:
+            raise ValueError(f"loss.vgg.weights contains unknown VGG19 layers: {sorted(unknown)}")
+        deepest = max(layers.index(name) for name in requested)
+        min_resolution = 2 ** sum(name.startswith("pool") for name in layers[:deepest + 1])
+        loss_resolution = hq["input_resolution"] if hq is not None else resolution
+        if loss_resolution < min_resolution:
+            raise ValueError(f"loss.vgg requires resolution >= {min_resolution}, got {loss_resolution}")
     if discriminator["img_resolution"] != resolution:
         raise ValueError("discriminator.img_resolution must match " + ("hq.img_resolution" if hq is not None else "generator.img_resolution"))
     discriminator_type = DiscriminatorType[discriminator["type"]]

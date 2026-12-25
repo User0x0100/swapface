@@ -32,7 +32,7 @@ min_lr_ratio = 0.1
 provider = "BLENDFACE"
 
 [loss.reconstruction]
-# L1/VGG 的共享作用范围；默认仅 same pair 做 self-reconstruction。
+# 普通 Generator 的 L1/VGG 作用范围；HQ 模式始终使用全部样本。
 scope = "same"
 
 
@@ -170,7 +170,7 @@ skip_layers = [0,1,2,3,4,5]
 
 # 独立 HQRefiner 训练：取消注释整个 [hq] 段即可启用，冻结所指定 checkpoint。
 # [generator] 仍为换脸训练保留；HQ 模式的低清模型结构由 checkpoint 决定。
-# HQ 同时接收低清换脸结果与原始目标脸，异身份样本不能用目标脸作 L1/VGG 真值。
+# HQ 接收低清换脸结果与原始目标脸；L1/VGG 比较显示域 HQ 下采样与 InSwapper 输出；ID 直接使用各自原始分辨率。
 # discriminator.img_resolution 必须匹配 hq.img_resolution。
 # [hq]
 # inswapper_checkpoint = "/path/to/inswapper128.pth"

@@ -66,7 +66,7 @@ class SMIRKMotionLoss(nn.Module):
         # Official SMIRK demo: RGB [0, 1] without ImageNet normalization,
         # cropped face 224x224. Input here is FFHQ/ArcFace restored [-1,1].
         images = (images.float() + 1.0) * 0.5
-        return F.interpolate(images, size=(224, 224), mode="bilinear", align_corners=False)
+        return F.interpolate(images, size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
 
     @torch.no_grad()
     def encode_reference(self, reference: Tensor) -> dict[str, Tensor]:
