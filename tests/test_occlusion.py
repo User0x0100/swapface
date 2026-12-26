@@ -1,4 +1,4 @@
-"""遮挡增强、OCC 监督区域与 ID 梯度门控的轻量回归：uv run --no-sync python -m swapface.test_occlusion。"""
+"""遮挡增强、OCC 监督区域与 ID 梯度门控的轻量回归：uv run --no-sync pytest -q tests/test_occlusion.py。"""
 
 import tempfile
 from pathlib import Path
@@ -7,8 +7,8 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .config import DEFAULT_OCCLUSION_CONFIG
-from .occlusion import OcclusionAugmentor, gate_identity_gradient
+from swapface.config import DEFAULT_OCCLUSION_CONFIG
+from swapface.occlusion import OcclusionAugmentor, gate_identity_gradient
 
 GEOMETRY = {key: value for key, value in DEFAULT_OCCLUSION_CONFIG.items() if key.endswith("_pct") or key.endswith("_deg")}
 
@@ -115,7 +115,7 @@ def main() -> None:
         assert bool(((expected_alpha > 0.01) & (expected_alpha < 0.99)).any())
 
     # Trainer 的遮挡适配层不修改既有 DataLoader 六项契约。
-    from .train import Trainer
+    from swapface.train import Trainer
 
     class DummyLoader:
         def next(self):
@@ -150,7 +150,7 @@ def main() -> None:
     untouched = (out == 0).flatten(1).all(dim=1)
     assert bool(untouched.any() and (~untouched).any())
     assert bool((gate[untouched] == 1).all())
-    from .config import load_train_config, resolve_train_config
+    from swapface.config import load_train_config, resolve_train_config
 
     existing = load_train_config("experiments/train.toml")
     assert "occlusion" not in existing["data"]
@@ -180,6 +180,10 @@ def main() -> None:
         else:
             raise AssertionError(f"无效范围意外通过: {field}={value}")
     print("PASS: identity gradients, RGBA/procedural overlays, percent geometry/degree rotation, config validation")
+
+
+def test_occlusion() -> None:
+    main()
 
 
 if __name__ == "__main__":

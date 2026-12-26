@@ -127,8 +127,9 @@ class StyleGAN2Projection(nn.Module):
         generator = coarse.generator
         self.id_mapping = deepcopy(generator.id_mapping)
         self.style = deepcopy(generator.style)
-        self.modulations = nn.ModuleList(deepcopy(layer.modulation) for layer in _modulated_layers(generator))
-        self.width = sum(layer.in_ch for layer in _modulated_layers(generator))
+        layers = _modulated_layers(generator)
+        self.modulations = nn.ModuleList(deepcopy(layer.modulation) for layer in layers)
+        self.width = sum(layer.in_ch for layer in layers)
 
     def forward(self, identity: Tensor) -> Tensor:
         w = self.style(self.id_mapping(identity))

@@ -1,4 +1,4 @@
-"""全局 FFHQ/ArcFace 训练坐标系的 CPU 回归：python -m swapface.test_generation_alignment。"""
+"""全局 FFHQ/ArcFace 训练坐标系的 CPU 回归：pytest -q tests/test_generation_alignment.py。"""
 
 import copy
 import tempfile
@@ -18,11 +18,11 @@ from misc.face_alignment import (
 )
 from misc.models.id_encoder import get_alignment_template
 
-from .config import resolve_train_config
-from .dataloader import TrainingDataLoader
-from .dataloader_common import FFHQ_TO_ARCFACE112_ROI, generation_alignment_rois
-from .dataloader_native import _resize_roi, make_affine_thetas
-from .experiment import config_sha256
+from swapface.config import resolve_train_config
+from swapface.dataloader import TrainingDataLoader
+from swapface.dataloader_common import FFHQ_TO_ARCFACE112_ROI, generation_alignment_rois
+from swapface.dataloader_native import _resize_roi, make_affine_thetas
+from swapface.experiment import config_sha256
 
 
 def main():
@@ -127,7 +127,7 @@ def main():
     restore[:, :2, :] = theta_restore
     torch.testing.assert_close(torch.bmm(eye, restore), torch.eye(3).expand(2,-1,-1), atol=2e-6, rtol=0)
     # 训练损失 ID teacher 在 ArcFace 模式不做第二次 FFHQ crop，且保持梯度链路。
-    from .train import Trainer
+    from swapface.train import Trainer
     fake_trainer = object.__new__(Trainer)
     fake_trainer.face_alignment = "arcface"
     fake_trainer.img_resolution = 128
@@ -155,9 +155,9 @@ def main():
     from misc.models.id_encoder import IDEncoderProvider
     from models.networks import Generator
 
-    from . import export
-    from .contracts import CHECKPOINT_VERSION
-    from .inference import get_arcface_alignment_template, load_generator
+    from swapface import export
+    from swapface.contracts import CHECKPOINT_VERSION
+    from swapface.inference import get_arcface_alignment_template, load_generator
     model = Generator(img_resolution=16, latent_resolution=4, base_ch=4,
                       max_ch=8, num_latent=1).eval()
     with tempfile.TemporaryDirectory() as tmp:
@@ -198,6 +198,10 @@ def main():
             raise AssertionError("未拒绝无效对齐 checkpoint")
 
     print("PASS: ArcFace128 template family 128/224/256/512, 112 identity crop, mixed/same src, restored gradients, checkpoint & ONNX metadata")
+
+
+def test_generation_alignment() -> None:
+    main()
 
 
 if __name__ == "__main__":

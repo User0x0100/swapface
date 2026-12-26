@@ -17,33 +17,12 @@ from torch import Tensor, nn
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 
 from .contracts import ONNX_CONTRACT
-from .export import OnnxExportOptions, export_to_onnx, hq_export_metadata
-from .inference import HQPipeline, load_generator, load_hq_refiner, validate_hq_attachment
-from .split_identity import SplitIdentityEncoder, build_split_models
+from .export import IDEncoderNHWCAdapter, OnnxExportOptions, SwapFaceNHWCAdapter, attach_hq_for_export, export_to_onnx
+from .inference import load_generator
+from .split_identity import build_split_models
 
 SPLIT_PROTOCOL_VERSION = 3
 _UNSUPPORTED_TRT_OPS = frozenset({"SplitToSequence", "SequenceAt"})
-
-
-class ClientNHWCAdapter(nn.Module):
-    def __init__(self, runtime: nn.Module) -> None:
-        super().__init__()
-        self.runtime = runtime
-
-    def forward(self, faces: Tensor, identity_condition: Tensor) -> Tensor:
-        images = torch.clamp(faces, -1.0, 1.0).permute(0, 3, 1, 2).contiguous()
-        output = self.runtime(images, identity_condition)
-        return output.permute(0, 2, 3, 1)
-
-
-class ServerNHWCAdapter(nn.Module):
-    def __init__(self, server: SplitIdentityEncoder) -> None:
-        super().__init__()
-        self.server = server
-
-    def forward(self, faces: Tensor) -> Tensor:
-        images = torch.clamp(faces, -1.0, 1.0).permute(0, 3, 1, 2).contiguous()
-        return self.server(images)
 
 
 def _stable_digest(model: nn.Module, *, metadata: dict[str, Any]) -> str:
@@ -122,11 +101,8 @@ def _prune_export_reports(stage: Path, keep: set[Path]) -> None:
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def export_split(
@@ -155,16 +131,13 @@ def export_split(
     generator, provider, step = load_generator(checkpoint_path)
     encoder = IDEncoder(provider)
     server, runtime = build_split_models(generator, encoder)
-    client_runtime: nn.Module = runtime
-    image_resolution = generator.img_resolution
-    hq_metadata: dict[str, str] = {}
-    if hq_checkpoint is not None:
-        hq, hq_step = load_hq_refiner(hq_checkpoint)
-        validate_hq_attachment(hq, generator.img_resolution, generator.face_alignment)
-        client_runtime = HQPipeline(runtime, hq).eval()
-        image_resolution = hq.img_resolution
-        hq_metadata = hq_export_metadata(hq, hq_step)
-        file_prefix += f"-hq{hq_step}"
+    client_runtime, image_resolution, hq_metadata, file_prefix = attach_hq_for_export(
+        runtime,
+        generator_resolution=generator.img_resolution,
+        face_alignment=generator.face_alignment,
+        file_prefix=file_prefix,
+        hq_checkpoint=hq_checkpoint,
+    )
     generator_type = server.projection.generator_type
     width = server.projection.condition_width
     layout = "NHWC" if nhwc else "NCHW"
@@ -199,7 +172,7 @@ def export_split(
     with TemporaryDirectory(prefix=".split-stage-", dir=output_root) as stage_dir:
         stage = Path(stage_dir)
 
-        client = (ClientNHWCAdapter(client_runtime) if nhwc else client_runtime).cpu().eval()
+        client = (SwapFaceNHWCAdapter(client_runtime) if nhwc else client_runtime).cpu().eval()
         target_shape = (batch_size, image_resolution, image_resolution, generator.img_channels) if nhwc else (
             batch_size, generator.img_channels, image_resolution, image_resolution,
         )
@@ -213,7 +186,7 @@ def export_split(
         _validate_onnx(client_path, client=True)
 
         server_device = torch.device(device)
-        server_model = (ServerNHWCAdapter(server) if nhwc else server).to(server_device).eval()
+        server_model = (IDEncoderNHWCAdapter(server) if nhwc else server).to(server_device).eval()
         identity_shape = (batch_size, 112, 112, 3) if nhwc else (batch_size, 3, 112, 112)
         server_path = export_to_onnx(
             server_model, (torch.randn(identity_shape, device=server_device),),

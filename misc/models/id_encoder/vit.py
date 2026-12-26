@@ -55,19 +55,6 @@ def transface_l():
     )
 
 
-# Backward-compatible aliases for existing imports.
-def vit_s():
-    return transface_s()
-
-
-def vit_b():
-    return transface_b()
-
-
-def vit_l():
-    return transface_l()
-
-
 def plsc_face_vit_b():
     """PLSC FaceViT-B used by the WebFace42M CosFace PFC-0.3 model."""
     return VisionTransformer(
@@ -475,13 +462,6 @@ class VisionTransformer(nn.Module):
         elif isinstance(m, nn.LayerNorm):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
-
-    @torch.jit.ignore
-    def no_weight_decay(self):
-        return {"pos_embed", "cls_token"}
-
-    def get_classifier(self):
-        return self.head
 
     def random_masking(self, x, mask_ratio=0.1):
         """

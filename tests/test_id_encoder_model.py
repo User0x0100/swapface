@@ -8,8 +8,8 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from .iresnet import IBasicBlock, iresnet50, iresnet100, w600k_iresnet50
-from .model import IDEncoder, IDEncoderProvider, IDEncoderProviderConfig
+from misc.models.id_encoder.iresnet import IBasicBlock, iresnet50, iresnet100, w600k_iresnet50
+from misc.models.id_encoder.model import IDEncoder, IDEncoderProvider, IDEncoderProviderConfig
 
 
 class _TinyBackbone(nn.Module):

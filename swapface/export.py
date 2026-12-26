@@ -1,6 +1,5 @@
 import argparse
 import os
-import random
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -11,10 +10,15 @@ from torch import Tensor, nn
 
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 from models.hq_refiner import HQRefiner
-from models.networks import Generator
 
 from .contracts import ONNX_CONTRACT
-from .inference import HQPipeline, load_generator, load_hq_refiner, validate_hq_attachment
+from .inference import (
+    HQPipeline,
+    configure_deterministic_inference_runtime,
+    load_generator,
+    load_hq_refiner,
+    validate_hq_attachment,
+)
 
 DEFAULT_ID_ENCODER_PROVIDER_NAME = IDEncoderProvider.BLENDFACE.name
 
@@ -23,19 +27,6 @@ DEFAULT_ID_ENCODER_PROVIDER_NAME = IDEncoderProvider.BLENDFACE.name
 class OnnxExportOptions:
     optimize: bool = False
     opset_version: int | None = None
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Reproducibility
-# ──────────────────────────────────────────────────────────────────────────────
-def _configure_export_runtime() -> None:
-    random.seed(42)
-    torch.manual_seed(42)
-    torch.set_float32_matmul_precision("highest")
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cuda.matmul.allow_tf32 = False
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -66,7 +57,7 @@ class HQRefinerNHWCAdapter(nn.Module):
 
 
 class IDEncoderNHWCAdapter(nn.Module):
-    def __init__(self, model: IDEncoder) -> None:
+    def __init__(self, model: nn.Module) -> None:
         super().__init__()
         self.model = model
 
@@ -148,6 +139,21 @@ def hq_export_metadata(hq: HQRefiner, step: int) -> dict[str, str]:
             "swapface.hq.output_resolution": str(hq.img_resolution)}
 
 
+def attach_hq_for_export(
+    runtime: nn.Module,
+    *,
+    generator_resolution: int,
+    face_alignment: str,
+    file_prefix: str,
+    hq_checkpoint: str | Path | None,
+) -> tuple[nn.Module, int, dict[str, str], str]:
+    if hq_checkpoint is None:
+        return runtime, generator_resolution, {}, file_prefix
+    hq, hq_step = load_hq_refiner(hq_checkpoint)
+    validate_hq_attachment(hq, generator_resolution, face_alignment)
+    return HQPipeline(runtime, hq).eval(), hq.img_resolution, hq_export_metadata(hq, hq_step), f"{file_prefix}-hq{hq_step}"
+
+
 def export_swapface(
     checkpoint_path: str,
     batch_size: int = 1,
@@ -174,15 +180,13 @@ def export_swapface(
     network_config = model.network_cfg
     image_resolution, image_channels, identity_dim = network_config["img_resolution"], network_config.get("img_channels", 3), network_config["id_dim"]
 
-    runtime: nn.Module = model
-    hq_metadata: dict[str, str] = {}
-    if hq_checkpoint is not None:
-        hq, hq_step = load_hq_refiner(hq_checkpoint)
-        validate_hq_attachment(hq, model.img_resolution, model.face_alignment)
-        runtime = HQPipeline(model, hq).eval()
-        image_resolution = hq.img_resolution
-        hq_metadata = hq_export_metadata(hq, hq_step)
-        file_prefix += f"-hq{hq_step}"
+    runtime, image_resolution, hq_metadata, file_prefix = attach_hq_for_export(
+        model,
+        generator_resolution=model.img_resolution,
+        face_alignment=model.face_alignment,
+        file_prefix=file_prefix,
+        hq_checkpoint=hq_checkpoint,
+    )
 
     if nhwc:
         wrapped = SwapFaceNHWCAdapter(runtime).to(target_device)
@@ -335,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    _configure_export_runtime()
+    configure_deterministic_inference_runtime()
     parser = build_parser()
     args = parser.parse_args()
 

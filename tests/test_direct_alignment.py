@@ -1,4 +1,4 @@
-"""直接从原图生成 ArcFace 训练图像：python -m swapface.test_direct_alignment。"""
+"""直接从原图生成 ArcFace 训练图像：pytest -q tests/test_direct_alignment.py。"""
 
 import tempfile
 from importlib import import_module
@@ -11,9 +11,9 @@ from PIL import Image
 
 from misc.face_alignment import FFHQ_TO_ARCFACE_112_AFFINE_512, ffhq_to_arcface_affine
 
-from .dataloader import TrainingDataLoader
-from .dataloader_common import FFHQ_TO_ARCFACE112_ROI, ImageDecoderBackend, generation_alignment_rois
-from .dataloader_native import _resize_roi
+from swapface.dataloader import TrainingDataLoader
+from swapface.dataloader_common import FFHQ_TO_ARCFACE112_ROI, ImageDecoderBackend, generation_alignment_rois
+from swapface.dataloader_native import _resize_roi
 
 
 def _normalized(image: Image.Image, batch_size: int) -> torch.Tensor:
@@ -189,7 +189,7 @@ def main() -> None:
             # 对同尺寸 FFHQ 执行一次 bicubic；112 身份分支仍独立 Lanczos 采样。
             from misc.face_alignment import make_ffhq_to_arcface_grid
 
-            from .dataloader_native import _NativeTrainingDataLoader
+            from swapface.dataloader_native import _NativeTrainingDataLoader
 
             native_gpu = _NativeTrainingDataLoader(batch_size=2, device=torch.device("cuda"),
                                                    src=[ffhq_dir], dst=[dst_dir], py_num_workers=0,
@@ -225,6 +225,10 @@ def main() -> None:
         torch.testing.assert_close(same_identity, expected_id, atol=0, rtol=0)
 
     print("PASS: direct ArcFace generation, multi-resolution ROIs, high-res GPU path, 112 teacher, padding, same pairs and DALI comparison")
+
+
+def test_direct_alignment() -> None:
+    main()
 
 
 if __name__ == "__main__":

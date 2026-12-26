@@ -1,4 +1,4 @@
-"""无需下载权重的 ID 编码器混合精度回归检查：uv run --no-sync python -m swapface.test_id_encoder_precision"""
+"""无需下载权重的 ID 编码器混合精度回归检查：uv run --no-sync pytest -q tests/test_id_encoder_precision.py"""
 
 import torch
 from torch import nn
@@ -28,6 +28,10 @@ def main() -> None:
     assert bf16_embeddings.dtype == torch.bfloat16
 
     print("PASS: ID encoder follows the caller autocast precision without forcing FP32")
+
+
+def test_id_encoder_precision() -> None:
+    main()
 
 
 if __name__ == "__main__":

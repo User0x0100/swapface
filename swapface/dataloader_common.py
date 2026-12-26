@@ -122,6 +122,49 @@ def validate_range(name: str, value: FloatRange) -> FloatRange:
     return low, high
 
 
+def validate_geometry_ranges(
+    rotation_range: FloatRange,
+    scale_factor_range: FloatRange,
+    tx_range: FloatRange,
+    ty_range: FloatRange,
+) -> tuple[FloatRange, FloatRange, FloatRange, FloatRange]:
+    rotation_range = validate_range("rotation_range", rotation_range)
+    scale_factor_range = validate_range("scale_factor_range", scale_factor_range)
+    tx_range = validate_range("tx_range", tx_range)
+    ty_range = validate_range("ty_range", ty_range)
+    if scale_factor_range[0] <= 0.0:
+        raise ValueError(f"scale_factor_range 必须为正数范围，实际为 {scale_factor_range}")
+    return rotation_range, scale_factor_range, tx_range, ty_range
+
+
+def validate_loader_common_args(
+    *,
+    img_resolution: int,
+    alignment: str,
+    reader_prefetch_queue_depth: int,
+    brightness: float,
+    contrast: float,
+    saturation: float,
+    flip_prob: float,
+    same_prob: float,
+) -> None:
+    if img_resolution <= 0:
+        raise ValueError(f"img_resolution 必须为正数，实际为 {img_resolution}")
+    if alignment not in ("ffhq", "arcface"):
+        raise ValueError(f"生成对齐标准无效：{alignment!r}")
+    if reader_prefetch_queue_depth <= 0:
+        raise ValueError(f"reader_prefetch_queue_depth 必须为正数，实际为 {reader_prefetch_queue_depth}")
+    for name, value in (("brightness", brightness), ("contrast", contrast), ("saturation", saturation), ("flip_prob", flip_prob), ("same_prob", same_prob)):
+        if not np.isfinite(value):
+            raise ValueError(f"{name} 必须为有限数值，实际为 {value}")
+    if min(brightness, contrast, saturation) < 0.0:
+        raise ValueError("brightness/contrast/saturation 不能为负数")
+    if not 0.0 <= flip_prob <= 1.0:
+        raise ValueError(f"flip_prob 必须位于 [0, 1]，实际为 {flip_prob}")
+    if not 0.0 <= same_prob <= 1.0:
+        raise ValueError(f"same_prob 必须位于 [0, 1]，实际为 {same_prob}")
+
+
 def is_identity_geometry(rotation_range: FloatRange, scale_factor_range: FloatRange, tx_range: FloatRange, ty_range: FloatRange) -> bool:
     """几何增强是否严格等于恒等变换；与翻转和色彩增强无关。"""
     return rotation_range == (0.0, 0.0) and scale_factor_range == (1.0, 1.0) and tx_range == (0.0, 0.0) and ty_range == (0.0, 0.0)

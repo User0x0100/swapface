@@ -37,12 +37,8 @@ def build_discriminator(config: Mapping[str, Any]) -> nn.Module:
     return model
 
 
-# 兼容仍直接导入旧泛型名称的外部代码；训练配置和新代码使用明确类型名。
-Discriminator = FIRMinibatchStdDiscriminator
-
 __all__ = [
     "INSTANCE_NORM_RESIDUAL_MIN_RESOLUTION",
-    "Discriminator",
     "DiscriminatorType",
     "FIRMinibatchStdDiscriminator",
     "InstanceNormResidualDiscriminator",

@@ -1,4 +1,4 @@
-"""Split identity export regression: .venv/bin/python -m swapface.test_split_identity.
+"""Split identity export regression: pytest -q tests/test_split_identity.py.
 
 No model downloads: a tiny fake encoder exercises the real checkpoint/export
 pair and ONNX Runtime evaluation for both Coarse architectures.
@@ -293,6 +293,10 @@ def main() -> None:
             _run_pair(generator_type, Path(tmp))
             _test_nchw_pair(Path(tmp), generator_type)
     print("PASS: split InSwapper/StyleGAN2 model parity, ONNX export, and ORT execution")
+
+
+def test_split_identity() -> None:
+    main()
 
 
 if __name__ == "__main__":

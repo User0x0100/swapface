@@ -254,15 +254,9 @@ def output_lock(output: Path):
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def prepare_output(
-    output: Path,
-    size: int,
-    archives: list[ArchiveIdentity],
-    dataset_format: str = "zip",
-) -> None:
+def _prepare_manifest_dir(output: Path, expected: dict[str, object], *, recursive_parts: bool) -> None:
     output.mkdir(parents=True, exist_ok=True)
     manifest_path = output / MANIFEST_NAME
-    expected = manifest_value(size, archives, dataset_format)
 
     if manifest_path.exists():
         try:
@@ -273,7 +267,7 @@ def prepare_output(
         if actual != expected:
             raise RuntimeError(f"output directory belongs to a different postprocess run: {manifest_path}")
 
-        for temporary in (output.rglob("*.part") if dataset_format == "vggface2hq" else output.glob("*.part")):
+        for temporary in (output.rglob("*.part") if recursive_parts else output.glob("*.part")):
             temporary.unlink()
         return
 
@@ -286,30 +280,23 @@ def prepare_output(
     write_json_atomic(manifest_path, expected)
 
 
+def prepare_output(
+    output: Path,
+    size: int,
+    archives: list[ArchiveIdentity],
+    dataset_format: str = "zip",
+) -> None:
+    _prepare_manifest_dir(
+        output,
+        manifest_value(size, archives, dataset_format),
+        recursive_parts=dataset_format == "vggface2hq",
+    )
+
+
 def prepare_fairface_output(args: argparse.Namespace, archives: list[ArchiveIdentity]) -> None:
-    output = args.output
-    output.mkdir(parents=True, exist_ok=True)
-    manifest_path = output / MANIFEST_NAME
-    expected = fairface_manifest_value(args, archives)
-
-    if manifest_path.exists():
-        try:
-            actual = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise RuntimeError(f"invalid manifest: {manifest_path}") from error
-        if actual != expected:
-            raise RuntimeError(f"output directory belongs to a different postprocess run: {manifest_path}")
-        for temporary in output.rglob("*.part"):
-            temporary.unlink()
-    else:
-        for temporary in output.glob(f"{MANIFEST_NAME}.*.tmp"):
-            temporary.unlink()
-        if any(output.iterdir()):
-            raise RuntimeError(f"output directory is not empty but has no {MANIFEST_NAME}: {output}")
-        write_json_atomic(manifest_path, expected)
-
+    _prepare_manifest_dir(args.output, fairface_manifest_value(args, archives), recursive_parts=True)
     for group in FAIRFACE_GROUPS:
-        (output / group).mkdir(exist_ok=True)
+        (args.output / group).mkdir(exist_ok=True)
 
 
 def worker_zip(archive: str) -> zipfile.ZipFile:
@@ -341,15 +328,34 @@ def worker_image(archive: str, member: str, byte_range: tuple[int, int] | None) 
     return io.BytesIO(data)
 
 
-def process_one(task: tuple[str, str, str, int, tuple[int, int] | None]) -> str:
-    archive, member, destination, size, byte_range = task
-    target = Path(destination)
+def _save_png_atomic(image: Image.Image, target: Path) -> None:
     fd, temporary = tempfile.mkstemp(
         prefix=target.name + ".",
         suffix=".part",
         dir=target.parent,
     )
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as output:
+            fd_owned = False
+            image.save(output, format="PNG", compress_level=1)
+        os.replace(temporary, target)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
+
+def process_one(task: tuple[str, str, str, int, tuple[int, int] | None]) -> str:
+    archive, member, destination, size, byte_range = task
+    target = Path(destination)
     try:
         with worker_image(archive, member, byte_range) as source, Image.open(source) as opened:
             opened.load()
@@ -364,21 +370,9 @@ def process_one(task: tuple[str, str, str, int, tuple[int, int] | None]) -> str:
                     Image.Resampling.LANCZOS,
                     reducing_gap=3.0,
                 )
-
-            with os.fdopen(fd, "wb") as output:
-                image.save(output, format="PNG", compress_level=1)
-
-        os.replace(temporary, target)
+            _save_png_atomic(image, target)
         return target.name
     except BaseException as error:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
         raise RuntimeError(f"failed to process {archive}::{member} -> {target}") from error
@@ -488,25 +482,7 @@ def decode_fairface_image(item: FairFaceItem) -> np.ndarray:
 
 def save_fairface_image(task: tuple[Path, np.ndarray]) -> None:
     destination, array = task
-    fd, temporary = tempfile.mkstemp(
-        prefix=destination.name + ".",
-        suffix=".part",
-        dir=destination.parent,
-    )
-    try:
-        with os.fdopen(fd, "wb") as output:
-            Image.fromarray(array, mode="RGB").save(output, format="PNG", compress_level=1)
-        os.replace(temporary, destination)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+    _save_png_atomic(Image.fromarray(array, mode="RGB"), destination)
 
 
 def load_failed_keys(path: Path) -> set[str]:

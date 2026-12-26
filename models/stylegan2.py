@@ -134,9 +134,6 @@ class ToOutput(nn.Module):
         self.conv = ModulatedConv2d(in_ch, out_ch, w_dim, kernel_size=1, demodulate=False)
         self.bias = nn.Parameter(torch.zeros(1, out_ch, 1, 1))
         self.upsample = UpFIRDn2d(filt_size=len(blur_kernel)) if upsample else None
-        # UpFIRDn2d uses the same default [1,3,3,1] binomial filter.
-        if tuple(blur_kernel) != (1, 3, 3, 1):
-            raise ValueError("ToOutput currently supports blur_kernel=(1,3,3,1) only")
 
     def forward(self, x: Tensor, w: Tensor, previous: Tensor | None) -> Tensor:
         out = self.conv(x, w)
@@ -458,52 +455,3 @@ class Generator(nn.Module):
 
 
 __all__ = ["Generator"]
-
-
-if __name__ == "__main__":
-    from fvcore.nn import FlopCountAnalysis
-    from torchinfo import summary
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    batch_size = 1
-    network_cfg = {
-        "img_resolution": 128,
-        "img_channels": 3,
-        "id_dim": 512,
-        "w_dim": 512,
-        "mapping_layers": 8,
-        "start_resolution": 4,
-        "channels": (128, 512),
-        "blur_kernel": (1, 3, 3, 1),
-    }
-
-    model = Generator(**network_cfg).to(device).eval()
-    target = torch.randn(
-        (batch_size, network_cfg["img_channels"], network_cfg["img_resolution"], network_cfg["img_resolution"]),
-        device=device,
-    )
-    id_feat = torch.randn((batch_size, network_cfg["id_dim"]), device=device)
-
-    summary(
-        model,
-        input_data=(target, id_feat),
-        depth=3,
-        col_names=("input_size", "output_size", "num_params", "kernel_size", "mult_adds"),
-        row_settings=("var_names",),
-    )
-
-    with torch.no_grad():
-        output = model(target, id_feat)
-    print(f"output: {tuple(output.shape)}")
-    print("NetWork_Info:")
-    for k, v in network_cfg.items():
-        print(f"  {k:30}: {v}")
-
-    flops = FlopCountAnalysis(model, (target, id_feat))
-    flops.unsupported_ops_warnings(False)
-    macs = flops.total()
-    print(f"\n模型总MACs（fvcore 可统计算子）: {macs / 1e9:.4f} GMACs")
-    print(f"约合FLOPs（按 1 MAC = 2 FLOPs）: {2 * macs / 1e9:.4f} GFLOPs")
-    unsupported = flops.unsupported_ops()
-    if unsupported:
-        print(f"未计入算子: {', '.join(sorted(unsupported))}")

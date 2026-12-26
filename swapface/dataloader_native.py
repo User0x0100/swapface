@@ -23,7 +23,8 @@ from .dataloader_common import (
     prepare_source_identity_faces,
     read_pair_with_retry,
     source_identity_mode,
-    validate_range,
+    validate_geometry_ranges,
+    validate_loader_common_args,
 )
 
 
@@ -138,12 +139,9 @@ def make_affine_thetas(
     device: torch.device,
 ) -> tuple[Tensor, Tensor]:
     """返回 augmentation output->input theta 与恢复用 canonical->augmented theta。"""
-    rotation_range = validate_range("rotation_range", rotation_range)
-    scale_factor_range = validate_range("scale_factor_range", scale_factor_range)
-    tx_range = validate_range("tx_range", tx_range)
-    ty_range = validate_range("ty_range", ty_range)
-    if scale_factor_range[0] <= 0.0:
-        raise ValueError(f"scale_factor_range 必须为正数范围，实际为 {scale_factor_range}")
+    rotation_range, scale_factor_range, tx_range, ty_range = validate_geometry_ranges(
+        rotation_range, scale_factor_range, tx_range, ty_range
+    )
 
     # 与 DALI 一致：旋转中心为 H/2，而 align_corners=False 的像素中心为 (H-1)/2。
     # 直接在归一化坐标构造矩阵，保留这半像素偏移及相同的随机参数采样顺序。
@@ -212,20 +210,19 @@ class _NativeTrainingDataLoader:
             raise ValueError("batch_size 必须为正数")
         if py_num_workers < 0:
             raise ValueError("py_num_workers 不能为负数")
-        if reader_prefetch_queue_depth <= 0:
-            raise ValueError("reader_prefetch_queue_depth 必须为正数")
-        if min(brightness, contrast, saturation) < 0.0:
-            raise ValueError("brightness/contrast/saturation 不能为负数")
-        if not 0.0 <= flip_prob <= 1.0:
-            raise ValueError("flip_prob 必须位于 [0, 1]")
-        if not 0.0 <= same_prob <= 1.0:
-            raise ValueError("same_prob 必须位于 [0, 1]")
+        validate_loader_common_args(
+            img_resolution=img_resolution,
+            alignment=alignment,
+            reader_prefetch_queue_depth=reader_prefetch_queue_depth,
+            brightness=brightness,
+            contrast=contrast,
+            saturation=saturation,
+            flip_prob=flip_prob,
+            same_prob=same_prob,
+        )
 
         self.device = device
         self.img_resolution = img_resolution
-        if alignment not in ("ffhq", "arcface"):
-            raise ValueError(f"无效的生成对齐标准：{alignment!r}")
-        self.alignment = alignment
         self.identity_mode = source_identity_mode(src, same_prob, alignment)
         self.source_ffhq_grid = make_ffhq_to_arcface_112_grid(img_resolution, batch_size, device) if self.identity_mode != "direct" else None
         gpu_align_ffhq = alignment == "arcface" and device.type == "cuda" and img_resolution >= 512
@@ -234,12 +231,9 @@ class _NativeTrainingDataLoader:
         self.contrast = contrast
         self.saturation = saturation
         self.flip_prob = flip_prob
-        self.rotation_range = validate_range("rotation_range", rotation_range)
-        self.scale_factor_range = validate_range("scale_factor_range", scale_factor_range)
-        self.tx_range = validate_range("tx_range", tx_range)
-        self.ty_range = validate_range("ty_range", ty_range)
-        if self.scale_factor_range[0] <= 0.0:
-            raise ValueError("scale_factor_range 必须为正数范围")
+        self.rotation_range, self.scale_factor_range, self.tx_range, self.ty_range = validate_geometry_ranges(
+            rotation_range, scale_factor_range, tx_range, ty_range
+        )
         self.apply_color_twist = any(value != 0.0 for value in (brightness, contrast, saturation))
         self.apply_geometry = not is_identity_geometry(self.rotation_range, self.scale_factor_range, self.tx_range, self.ty_range)
         # 仅在禁用随机几何增强时创建一次恒等矩阵，避免每个 batch 重复构造。
@@ -283,12 +277,14 @@ class _NativeTrainingDataLoader:
         if self.generation_grid is not None:
             # 原图恰好就是目标尺寸时，在 GPU 数据加载阶段执行一次高质量固定仿射。
             # 对非同尺寸 FFHQ 或 ArcFace 原生 SRC，CPU 已一次 Lanczos 采样，不能再变换。
-            if src_gpu_align.any():
-                aligned_src = F.grid_sample(src, self.generation_grid, mode="bicubic", padding_mode="border", align_corners=False).clamp_(0.0, 255.0)
-                src = aligned_src if src_gpu_align.all() else torch.where(src_gpu_align.to(self.device)[:, None, None, None], aligned_src, src)
-            if dst_gpu_align.any():
-                aligned_dst = F.grid_sample(dst, self.generation_grid, mode="bicubic", padding_mode="border", align_corners=False).clamp_(0.0, 255.0)
-                dst = aligned_dst if dst_gpu_align.all() else torch.where(dst_gpu_align.to(self.device)[:, None, None, None], aligned_dst, dst)
+            def _apply_gpu_align(images: Tensor, mask: Tensor) -> Tensor:
+                if not mask.any():
+                    return images
+                aligned = F.grid_sample(images, self.generation_grid, mode="bicubic", padding_mode="border", align_corners=False).clamp_(0.0, 255.0)
+                return aligned if mask.all() else torch.where(mask.to(self.device)[:, None, None, None], aligned, images)
+
+            src = _apply_gpu_align(src, src_gpu_align)
+            dst = _apply_gpu_align(dst, dst_gpu_align)
 
         if self.flip_prob > 0.0:
             src_flip = torch.rand((batch_size, 1, 1, 1), device=self.device) < self.flip_prob

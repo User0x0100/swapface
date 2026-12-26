@@ -41,7 +41,6 @@ class OcclusionAugmentor:
         if not 0.0 < probability <= 1.0:
             raise ValueError("occlusion.prob 必须在 (0, 1] 内")
         self.probability = probability
-        self.device = device
         self.size_range_pct = tuple(size_range_pct)
         self.center_x_range_pct = tuple(center_x_range_pct)
         self.center_y_range_pct = tuple(center_y_range_pct)

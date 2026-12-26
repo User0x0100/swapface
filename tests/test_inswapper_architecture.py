@@ -1,6 +1,6 @@
 """Identity-bottleneck architecture and checkpoint smoke test.
 
-Run: python -m swapface.test_inswapper_architecture
+Run: pytest -q tests/test_inswapper_architecture.py
 """
 
 import math
@@ -75,6 +75,10 @@ def main() -> None:
         loaded, _, step = load_generator(path)
         assert step == 1 and loaded.network_cfg == model.network_cfg
     print("PASS: InSwapper single-stage U-Net, FiLM bottleneck, skips, gradients, checkpoint")
+
+
+def test_inswapper_architecture() -> None:
+    main()
 
 
 if __name__ == "__main__":

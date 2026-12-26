@@ -24,21 +24,13 @@ DEFAULT_TRAIN_CONFIG: dict[str, Any] = {
     "sample_save_every": 1000,
     "checkpoint_save_every": 10000,
 }
-DEFAULT_OPTIMIZER_STAGE_CONFIG: dict[str, Any] = {
-    "lr": 1e-4,
-}
 DEFAULT_OPTIMIZER_CONFIG: dict[str, Any] = {
-    "generator": dict(DEFAULT_OPTIMIZER_STAGE_CONFIG),
-    "discriminator": dict(DEFAULT_OPTIMIZER_STAGE_CONFIG),
-}
-DEFAULT_SCHEDULER_STAGE_CONFIG: dict[str, Any] = {
-    "type": "none",
-    "t_max": 20000,
-    "min_lr_ratio": 0.1,
+    "generator": {"lr": 1e-4},
+    "discriminator": {"lr": 1e-4},
 }
 DEFAULT_SCHEDULER_CONFIG: dict[str, Any] = {
-    "generator": dict(DEFAULT_SCHEDULER_STAGE_CONFIG),
-    "discriminator": dict(DEFAULT_SCHEDULER_STAGE_CONFIG),
+    "generator": {"type": "none", "t_max": 20000, "min_lr_ratio": 0.1},
+    "discriminator": {"type": "none", "t_max": 20000, "min_lr_ratio": 0.1},
 }
 DEFAULT_GENERATOR_CONFIG: dict[str, Any] = {
     "type": "inswapper", "img_resolution": 512, "id_dim": 512,
@@ -62,35 +54,17 @@ DEFAULT_IDENTITY_LOSS_PROVIDER = IDEncoderProvider.MS1MV3_ARCFACE_R50_FP16
 DEFAULT_IDENTITY_CONFIG: dict[str, Any] = {
     "provider": DEFAULT_GENERATOR_ID_ENCODER_PROVIDER.name,
 }
-DEFAULT_VGG_PERCEPTUAL_LOSS_WEIGHT: dict[str, float] = {
-    "conv1_2": 2.5,
-    "conv2_2": 2.5,
-    "conv3_3": 2.5,
-    "conv4_3": 2.5,
-}
-DEFAULT_GAN_LOSS_CONFIG = {"weight": 1.0}
-DEFAULT_IDENTITY_LOSS_CONFIG = {"provider": DEFAULT_IDENTITY_LOSS_PROVIDER.name, "weight": 10.0, "exclude_parsing_labels": []}
-DEFAULT_R1_LOSS_CONFIG = {"enable": True, "interval": 16, "gamma": 10.0}
-DEFAULT_WFM_LOSS_CONFIG = {"enable": False, "weights": {"0": 0.5, "1": 1.0, "2": 1.0, "3": 1.0}}
-DEFAULT_GAZE_LOSS_CONFIG = {"enable": False, "weight": 1.0, "distribution_weight": 0.1, "confidence_weighted": True}
-DEFAULT_SMIRK_LOSS_CONFIG = {
-    "enable": False,
-    "pose_weight": 1.0,
-    "expression_weight": 1.0,
-    "jaw_weight": 1.0,
-    "eyelid_weight": 1.0,
-}
 DEFAULT_LOSS_CONFIG: dict[str, Any] = {
-    "gan": dict(DEFAULT_GAN_LOSS_CONFIG),
-    "identity": dict(DEFAULT_IDENTITY_LOSS_CONFIG),
-    "r1": dict(DEFAULT_R1_LOSS_CONFIG),
-    "wfm": dict(DEFAULT_WFM_LOSS_CONFIG),
+    "gan": {"weight": 1.0},
+    "identity": {"provider": DEFAULT_IDENTITY_LOSS_PROVIDER.name, "weight": 10.0, "exclude_parsing_labels": []},
+    "r1": {"enable": True, "interval": 16, "gamma": 10.0},
+    "wfm": {"enable": False, "weights": {"0": 0.5, "1": 1.0, "2": 1.0, "3": 1.0}},
     "mask": {"weight": 1.0},
-    "gaze": dict(DEFAULT_GAZE_LOSS_CONFIG),
-    "smirk": dict(DEFAULT_SMIRK_LOSS_CONFIG),
+    "gaze": {"enable": False, "weight": 1.0, "distribution_weight": 0.1, "confidence_weighted": True},
+    "smirk": {"enable": False, "pose_weight": 1.0, "expression_weight": 1.0, "jaw_weight": 1.0, "eyelid_weight": 1.0},
     "reconstruction": {"scope": "same"},
     "l1": {"enable": True, "weight": 10.0, "gaussian_blur": 0},
-    "vgg": {"enable": True, "weights": dict(DEFAULT_VGG_PERCEPTUAL_LOSS_WEIGHT)},
+    "vgg": {"enable": True, "weights": {"conv1_2": 2.5, "conv2_2": 2.5, "conv3_3": 2.5, "conv4_3": 2.5}},
 }
 
 DEFAULT_DATA_CONFIG: dict[str, Any] = {
@@ -294,84 +268,88 @@ def _normalize_identity(config: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _normalize_loss_config(loss: dict[str, Any], *, mask_enabled: bool = False) -> dict[str, Any]:
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def _normalize_unique_index_list(value: object, name: str, max_index: int) -> list[int]:
+    if not isinstance(value, (list, tuple)) or any(type(i) is not int or i < 0 or i > max_index for i in value) or len(set(value)) != len(value):
+        raise ValueError(f"{name} must be unique integer indices in [0,{max_index}]")
+    return sorted(value)
+
+
+def _normalize_loss(config: dict[str, Any], *, mask_enabled: bool = False) -> dict[str, Any]:
+    loss = _table(config, "loss", "[loss]")
     defaults = dict(DEFAULT_LOSS_CONFIG)
     if not mask_enabled:
         defaults.pop("mask")
     unknown = set(loss) - set(defaults)
     if unknown:
         raise ValueError(f"[loss] 包含未知字段：{sorted(unknown)}")
-    prefix = "loss"
 
-    raw_gan = _table(loss, "gan", f"[{prefix}.gan]")
-    gan = _with_defaults({key: value for key, value in raw_gan.items() if key != "spatial_weight"}, defaults["gan"], f"[{prefix}.gan]")
-    gan["weight"] = _float(gan["weight"], f"{prefix}.gan.weight", minimum=0.0)
+    raw_gan = _table(loss, "gan", "[loss.gan]")
     if "spatial_weight" in raw_gan:
-        gan["spatial_weight"] = _float(raw_gan["spatial_weight"], f"{prefix}.gan.spatial_weight", minimum=0.0)
+        raise ValueError("loss.gan.spatial_weight is no longer supported")
+    gan = _with_defaults(raw_gan, defaults["gan"], "[loss.gan]")
+    gan["weight"] = _float(gan["weight"], "loss.gan.weight", minimum=0.0)
 
-    raw_identity = _table(loss, "identity", f"[{prefix}.identity]")
+    raw_identity = _table(loss, "identity", "[loss.identity]")
     identity = _with_defaults(
         {key: value for key, value in raw_identity.items() if key not in {"min_similarity", "transition_width"}},
         defaults["identity"],
-        f"[{prefix}.identity]",
+        "[loss.identity]",
     )
-    identity["provider"] = _provider(identity["provider"], f"{prefix}.identity.provider")
-    identity["weight"] = _float(identity["weight"], f"{prefix}.identity.weight", minimum=0.0)
+    identity["provider"] = _provider(identity["provider"], "loss.identity.provider")
+    identity["weight"] = _float(identity["weight"], "loss.identity.weight", minimum=0.0)
     if "min_similarity" in raw_identity:
-        identity["min_similarity"] = _float(
-            raw_identity["min_similarity"], f"{prefix}.identity.min_similarity", minimum=-1.0, maximum=1.0
-        )
-        identity["transition_width"] = _float(
-            raw_identity.get("transition_width", 0.03),
-            f"{prefix}.identity.transition_width",
-            minimum=MIN_IDENTITY_TRANSITION_WIDTH,
-        )
+        identity["min_similarity"] = _float(raw_identity["min_similarity"], "loss.identity.min_similarity", minimum=-1.0, maximum=1.0)
+        identity["transition_width"] = _float(raw_identity.get("transition_width", 0.03), "loss.identity.transition_width", minimum=MIN_IDENTITY_TRANSITION_WIDTH)
     elif "transition_width" in raw_identity:
-        raise ValueError(f"{prefix}.identity.transition_width 要求同时提供 min_similarity")
+        raise ValueError("loss.identity.transition_width 要求同时提供 min_similarity")
     labels = identity["exclude_parsing_labels"]
     if not isinstance(labels, list):
-        raise TypeError(f"{prefix}.identity.exclude_parsing_labels 必须为整数数组")
+        raise TypeError("loss.identity.exclude_parsing_labels 必须为整数数组")
     validated: list[int] = []
     for index, label in enumerate(labels):
-        label = _int(label, f"{prefix}.identity.exclude_parsing_labels[{index}]", minimum=0)
+        label = _int(label, f"loss.identity.exclude_parsing_labels[{index}]", minimum=0)
         if label >= FACE_PARSING_NUM_CLASSES:
-            raise ValueError(f"{prefix}.identity.exclude_parsing_labels[{index}] 超出 [0, {FACE_PARSING_NUM_CLASSES - 1}]")
+            raise ValueError(f"loss.identity.exclude_parsing_labels[{index}] 超出 [0, {FACE_PARSING_NUM_CLASSES - 1}]")
         if label in validated:
-            raise ValueError(f"{prefix}.identity.exclude_parsing_labels 不允许重复标签：{label}")
+            raise ValueError(f"loss.identity.exclude_parsing_labels 不允许重复标签：{label}")
         validated.append(label)
     identity["exclude_parsing_labels"] = sorted(validated)
 
-    r1 = _with_defaults(_table(loss, "r1", f"[{prefix}.r1]"), defaults["r1"], f"[{prefix}.r1]")
-    r1["enable"] = _bool(r1["enable"], f"{prefix}.r1.enable")
-    r1["interval"] = _int(r1["interval"], f"{prefix}.r1.interval", minimum=1)
-    r1["gamma"] = _float(r1["gamma"], f"{prefix}.r1.gamma", minimum=0.0)
+    r1 = _with_defaults(_table(loss, "r1", "[loss.r1]"), defaults["r1"], "[loss.r1]")
+    r1["enable"] = _bool(r1["enable"], "loss.r1.enable")
+    r1["interval"] = _int(r1["interval"], "loss.r1.interval", minimum=1)
+    r1["gamma"] = _float(r1["gamma"], "loss.r1.gamma", minimum=0.0)
 
-    wfm = _with_defaults(_table(loss, "wfm", f"[{prefix}.wfm]"), defaults["wfm"], f"[{prefix}.wfm]")
-    wfm["enable"] = _bool(wfm["enable"], f"{prefix}.wfm.enable")
+    wfm = _with_defaults(_table(loss, "wfm", "[loss.wfm]"), defaults["wfm"], "[loss.wfm]")
+    wfm["enable"] = _bool(wfm["enable"], "loss.wfm.enable")
     raw_wfm_weights = wfm["weights"]
     if not isinstance(raw_wfm_weights, dict) or (wfm["enable"] and not raw_wfm_weights):
-        raise ValueError(f"[{prefix}.wfm.weights] 必须为非空表/对象")
+        raise ValueError("[loss.wfm.weights] 必须为非空表/对象")
     normalized_wfm_weights: dict[str, float] = {}
     for raw_index, raw_weight in raw_wfm_weights.items():
         try:
             index = int(raw_index)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"{prefix}.wfm.weights 的层索引必须为非负整数，实际为 {raw_index!r}") from exc
+            raise ValueError(f"loss.wfm.weights 的层索引必须为非负整数，实际为 {raw_index!r}") from exc
         if index < 0 or str(index) != str(raw_index):
-            raise ValueError(f"{prefix}.wfm.weights 的层索引必须为规范非负整数，实际为 {raw_index!r}")
-        normalized_wfm_weights[str(index)] = _float(raw_weight, f"{prefix}.wfm.weights.{index}", minimum=0.0)
+            raise ValueError(f"loss.wfm.weights 的层索引必须为规范非负整数，实际为 {raw_index!r}")
+        normalized_wfm_weights[str(index)] = _float(raw_weight, f"loss.wfm.weights.{index}", minimum=0.0)
     wfm["weights"] = normalized_wfm_weights
 
-    gaze = _with_defaults(_table(loss, "gaze", f"[{prefix}.gaze]"), defaults["gaze"], f"[{prefix}.gaze]")
-    gaze["enable"] = _bool(gaze["enable"], f"{prefix}.gaze.enable")
-    gaze["weight"] = _float(gaze["weight"], f"{prefix}.gaze.weight", minimum=0.0)
-    gaze["distribution_weight"] = _float(gaze["distribution_weight"], f"{prefix}.gaze.distribution_weight", minimum=0.0)
-    gaze["confidence_weighted"] = _bool(gaze["confidence_weighted"], f"{prefix}.gaze.confidence_weighted")
+    gaze = _with_defaults(_table(loss, "gaze", "[loss.gaze]"), defaults["gaze"], "[loss.gaze]")
+    gaze["enable"] = _bool(gaze["enable"], "loss.gaze.enable")
+    gaze["weight"] = _float(gaze["weight"], "loss.gaze.weight", minimum=0.0)
+    gaze["distribution_weight"] = _float(gaze["distribution_weight"], "loss.gaze.distribution_weight", minimum=0.0)
+    gaze["confidence_weighted"] = _bool(gaze["confidence_weighted"], "loss.gaze.confidence_weighted")
 
-    smirk = _with_defaults(_table(loss, "smirk", f"[{prefix}.smirk]"), defaults["smirk"], f"[{prefix}.smirk]")
-    smirk["enable"] = _bool(smirk["enable"], f"{prefix}.smirk.enable")
+    smirk = _with_defaults(_table(loss, "smirk", "[loss.smirk]"), defaults["smirk"], "[loss.smirk]")
+    smirk["enable"] = _bool(smirk["enable"], "loss.smirk.enable")
     for key in ("pose_weight", "expression_weight", "jaw_weight", "eyelid_weight"):
-        smirk[key] = _float(smirk[key], f"{prefix}.smirk.{key}", minimum=0.0)
+        smirk[key] = _float(smirk[key], f"loss.smirk.{key}", minimum=0.0)
 
     result = {"gan": gan, "identity": identity, "r1": r1, "wfm": wfm, "gaze": gaze, "smirk": smirk}
     if mask_enabled:
@@ -379,31 +357,27 @@ def _normalize_loss_config(loss: dict[str, Any], *, mask_enabled: bool = False) 
         mask["weight"] = _float(mask["weight"], "loss.mask.weight", minimum=0.0)
         result["mask"] = mask
 
-    reconstruction = _with_defaults(_table(loss, "reconstruction", f"[{prefix}.reconstruction]"), defaults["reconstruction"], f"[{prefix}.reconstruction]")
+    reconstruction = _with_defaults(_table(loss, "reconstruction", "[loss.reconstruction]"), defaults["reconstruction"], "[loss.reconstruction]")
     scope = reconstruction["scope"]
     if not isinstance(scope, str):
-        raise TypeError(f"{prefix}.reconstruction.scope 必须为字符串，实际为 {type(scope).__name__}")
+        raise TypeError(f"loss.reconstruction.scope 必须为字符串，实际为 {type(scope).__name__}")
     if scope not in {"same", "all"}:
-        raise ValueError(f"{prefix}.reconstruction.scope={scope!r} 无效，可选：same、all")
+        raise ValueError(f"loss.reconstruction.scope={scope!r} 无效，可选：same、all")
 
-    l1 = _with_defaults(_table(loss, "l1", f"[{prefix}.l1]"), defaults["l1"], f"[{prefix}.l1]")
-    l1["enable"] = _bool(l1["enable"], f"{prefix}.l1.enable")
-    l1["weight"] = _float(l1["weight"], f"{prefix}.l1.weight", minimum=0.0)
-    l1["gaussian_blur"] = _int(l1["gaussian_blur"], f"{prefix}.l1.gaussian_blur", minimum=0)
+    l1 = _with_defaults(_table(loss, "l1", "[loss.l1]"), defaults["l1"], "[loss.l1]")
+    l1["enable"] = _bool(l1["enable"], "loss.l1.enable")
+    l1["weight"] = _float(l1["weight"], "loss.l1.weight", minimum=0.0)
+    l1["gaussian_blur"] = _int(l1["gaussian_blur"], "loss.l1.gaussian_blur", minimum=0)
 
-    vgg = _with_defaults(_table(loss, "vgg", f"[{prefix}.vgg]"), defaults["vgg"], f"[{prefix}.vgg]")
-    vgg["enable"] = _bool(vgg["enable"], f"{prefix}.vgg.enable")
+    vgg = _with_defaults(_table(loss, "vgg", "[loss.vgg]"), defaults["vgg"], "[loss.vgg]")
+    vgg["enable"] = _bool(vgg["enable"], "loss.vgg.enable")
     raw_vgg_weights = vgg["weights"]
     if not isinstance(raw_vgg_weights, dict) or (vgg["enable"] and not raw_vgg_weights):
-        raise ValueError(f"[{prefix}.vgg.weights] 必须为非空表/对象")
-    vgg["weights"] = {str(layer): _float(weight, f"{prefix}.vgg.weights.{layer}", minimum=0.0) for layer, weight in raw_vgg_weights.items()}
+        raise ValueError("[loss.vgg.weights] 必须为非空表/对象")
+    vgg["weights"] = {str(layer): _float(weight, f"loss.vgg.weights.{layer}", minimum=0.0) for layer, weight in raw_vgg_weights.items()}
 
     result.update({"reconstruction": reconstruction, "l1": l1, "vgg": vgg})
     return result
-
-
-def _normalize_loss(config: dict[str, Any], *, mask_enabled: bool) -> dict[str, Any]:
-    return _normalize_loss_config(_table(config, "loss", "[loss]"), mask_enabled=mask_enabled)
 
 
 def _normalize_generator(config: dict[str, Any]) -> dict[str, Any]:
@@ -418,7 +392,7 @@ def _normalize_generator(config: dict[str, Any]) -> dict[str, Any]:
     for key in ("img_resolution", "id_dim"):
         result[key] = _int(result[key], f"generator.{key}", minimum=1)
     resolution = result["img_resolution"]
-    if resolution < 4 or resolution > 1024 or resolution & (resolution - 1):
+    if resolution < 4 or resolution > 1024 or not _is_power_of_two(resolution):
         raise ValueError("generator.img_resolution must be a power of 2 in [4,1024]")
     if kind == "inswapper":
         for key in ("latent_resolution", "num_latent", "base_ch", "max_ch"):
@@ -426,20 +400,17 @@ def _normalize_generator(config: dict[str, Any]) -> dict[str, Any]:
         if result["base_ch"] < 2 or result["max_ch"] < result["base_ch"]:
             raise ValueError("generator.base_ch/max_ch invalid")
         latent = result["latent_resolution"]
-        if latent < 2 or latent >= resolution or resolution % latent or (resolution // latent) & (resolution // latent - 1):
+        if latent < 2 or latent >= resolution or resolution % latent or not _is_power_of_two(resolution // latent):
             raise ValueError("generator.latent_resolution must be >= 2 and img_resolution / latent_resolution must be a power of 2 >= 2")
         if result["skip_mode"] not in ("cat", "add"):
             raise ValueError("generator.skip_mode must be cat/add")
         max_layer = (resolution // latent).bit_length() - 2
-        layers = result["skip_layers"]
-        if not isinstance(layers, (list, tuple)) or any(type(i) is not int or i < 0 or i > max_layer for i in layers) or len(set(layers)) != len(layers):
-            raise ValueError(f"generator.skip_layers must be unique integer indices in [0,{max_layer}]")
-        result["skip_layers"] = sorted(layers)
+        result["skip_layers"] = _normalize_unique_index_list(result["skip_layers"], "generator.skip_layers", max_layer)
     else:
         for key in ("w_dim", "mapping_layers", "start_resolution"):
             result[key] = _int(result[key], f"generator.{key}", minimum=1)
         start = result["start_resolution"]
-        if start < 4 or start > resolution or start & (start - 1):
+        if start < 4 or start > resolution or not _is_power_of_two(start):
             raise ValueError("generator.start_resolution must be power of 2 <= img_resolution")
         channels = result["channels"]
         if not isinstance(channels, (list, tuple)) or len(channels) != 2 or any(type(ch) is not int or ch <= 0 for ch in channels) or channels[0] > channels[1]:
@@ -448,10 +419,7 @@ def _normalize_generator(config: dict[str, Any]) -> dict[str, Any]:
         max_layer = resolution.bit_length() - start.bit_length()
         if "target_inject_layers" not in raw:
             result["target_inject_layers"] = list(range(max_layer + 1))
-        layers = result["target_inject_layers"]
-        if not isinstance(layers, (list, tuple)) or any(type(i) is not int or i < 0 or i > max_layer for i in layers) or len(set(layers)) != len(layers):
-            raise ValueError(f"generator.target_inject_layers must contain unique indices in [0,{max_layer}]")
-        result["target_inject_layers"] = sorted(layers)
+        result["target_inject_layers"] = _normalize_unique_index_list(result["target_inject_layers"], "generator.target_inject_layers", max_layer)
         if result["target_inject_mode"] not in ("concat", "add"):
             raise ValueError("generator.target_inject_mode must be concat/add")
         result["mask_enabled"] = _bool(result["mask_enabled"], "generator.mask_enabled")
@@ -634,8 +602,6 @@ def resolve_train_config(config: dict[str, Any]) -> dict[str, Any]:
     discriminator_type = DiscriminatorType[discriminator["type"]]
     if discriminator_type is DiscriminatorType.UNET:
         loss["r1"]["enable"] = False
-    if "spatial_weight" in loss["gan"]:
-        raise ValueError("loss.gan.spatial_weight is no longer supported")
     if discriminator_type is DiscriminatorType.FIR_MINIBATCH_STD:
         group_size = discriminator["minibatch_std_group_size"]
         if train["batch_size"] % group_size:

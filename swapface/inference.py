@@ -1,6 +1,8 @@
 """当前训练 checkpoint 与 ONNX 推理共用的输入约定。"""
 
+import random
 from pathlib import Path
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -14,26 +16,44 @@ from models.networks import Generator
 from .contracts import CHECKPOINT_VERSION
 
 
-def load_generator(checkpoint_path: str | Path) -> tuple[Generator, IDEncoderProvider, int]:
+def configure_deterministic_inference_runtime() -> None:
+    random.seed(42)
+    torch.manual_seed(42)
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cuda.matmul.allow_tf32 = False
+
+
+def _load_checkpoint_envelope(checkpoint_path: str | Path) -> tuple[dict[str, Any], dict[str, Any], str, int]:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    try:
-        version = checkpoint["version"]
-    except KeyError as error:
-        raise ValueError("checkpoint 缺少 version") from error
-    if version != CHECKPOINT_VERSION:
+    if "version" not in checkpoint:
+        raise ValueError("checkpoint 缺少 version")
+    if checkpoint["version"] != CHECKPOINT_VERSION:
         raise ValueError(f"仅支持当前 train.py 保存的 v{CHECKPOINT_VERSION} checkpoint")
-    if checkpoint.get("net_g", {}).get("network_cfg", {}).get("type") == "hq_refiner":
-        raise ValueError("HQRefiner checkpoint requires load_hq_refiner")
-    try:
-        provider = IDEncoderProvider[checkpoint["identity_encoders"]["generator"]]
-    except (KeyError, TypeError) as error:
-        raise ValueError("checkpoint 缺少有效的 Generator 身份编码器配置") from error
     if "face_alignment" not in checkpoint:
         raise ValueError("checkpoint 缺少 face_alignment")
     face_alignment = checkpoint["face_alignment"]
     if face_alignment not in ("ffhq", "arcface"):
         raise ValueError(f"checkpoint 人脸对齐标准无效：{face_alignment!r}")
+    if "step" not in checkpoint:
+        raise ValueError("checkpoint 缺少 step")
+    completed_step = checkpoint["step"]
+    if type(completed_step) is not int or completed_step <= 0:
+        raise ValueError(f"checkpoint.step 必须是正整数：{completed_step!r}")
     config = checkpoint["net_g"]["network_cfg"]
+    return checkpoint, config, face_alignment, completed_step
+
+
+def load_generator(checkpoint_path: str | Path) -> tuple[Generator, IDEncoderProvider, int]:
+    checkpoint, config, face_alignment, completed_step = _load_checkpoint_envelope(checkpoint_path)
+    if config.get("type") == "hq_refiner":
+        raise ValueError("HQRefiner checkpoint requires load_hq_refiner")
+    try:
+        provider = IDEncoderProvider[checkpoint["identity_encoders"]["generator"]]
+    except (KeyError, TypeError) as error:
+        raise ValueError("checkpoint 缺少有效的 Generator 身份编码器配置") from error
     if "type" not in config:
         raise ValueError("checkpoint Generator 配置缺少 type")
     if config["id_dim"] != 512:
@@ -41,30 +61,15 @@ def load_generator(checkpoint_path: str | Path) -> tuple[Generator, IDEncoderPro
     model = Generator(**config)
     # train.py 将用于推理的 EMA 权重存入 net_g；training_state.net_g 是训练权重。
     model.load_state_dict(checkpoint["net_g"]["state_dict"])
-    try:
-        completed_step = checkpoint["step"]
-    except KeyError as error:
-        raise ValueError("checkpoint 缺少 step") from error
-    if not isinstance(completed_step, int) or isinstance(completed_step, bool) or completed_step <= 0:
-        raise ValueError(f"checkpoint.step 必须是正整数：{completed_step!r}")
     model.face_alignment = face_alignment
     return model.eval(), provider, completed_step
 
 
 def load_hq_refiner(checkpoint_path: str | Path) -> tuple[HQRefiner, int]:
     """读取独立 HQRefiner EMA；不读取训练配置中的 InSwapper 路径。"""
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if checkpoint.get("version") != CHECKPOINT_VERSION:
-        raise ValueError(f"仅支持当前 v{CHECKPOINT_VERSION} checkpoint")
-    config = checkpoint["net_g"]["network_cfg"]
+    checkpoint, config, alignment, step = _load_checkpoint_envelope(checkpoint_path)
     if config.get("type") != "hq_refiner":
         raise ValueError("not an HQRefiner checkpoint")
-    alignment = checkpoint.get("face_alignment")
-    if alignment not in ("ffhq", "arcface"):
-        raise ValueError("invalid HQRefiner face_alignment")
-    step = checkpoint.get("step")
-    if type(step) is not int or step <= 0:
-        raise ValueError("checkpoint.step must be positive")
     model = HQRefiner(**{key: value for key, value in config.items() if key != "type"})
     model.load_state_dict(checkpoint["net_g"]["state_dict"], strict=True)
     model.face_alignment = alignment

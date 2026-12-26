@@ -45,7 +45,7 @@ from models.discriminator.upfirdn2d import initialize_upfirdn2d
 from models.hq_refiner import HQRefiner
 from models.networks import Generator
 
-from .config import load_train_config, resolve_train_config
+from .config import _normalize_generator, load_train_config, resolve_train_config
 from .contracts import CHECKPOINT_VERSION
 from .dataloader import ImageDecoderBackend, TrainingDataLoader
 from .dataloader_common import is_identity_geometry
@@ -69,7 +69,7 @@ from .experiment import (
 from .inference import load_generator
 from .occlusion import OcclusionAugmentor, gate_identity_gradient
 from .r1_matmul import make_r1_matmul_discriminator
-from .training_io import TrainingIO, cpu_checkpoint_snapshot, persist_recovery_snapshot
+from .training_io import TrainingIO, _remove_partial, cpu_checkpoint_snapshot, persist_recovery_snapshot
 
 EPS = 1e-8
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -472,14 +472,18 @@ class Trainer:
             if saved_precision == self.precision == "fp16":
                 if state["scaler_g"] is not None: self.scaler_g.load_state_dict(state["scaler_g"])
                 if state["scaler_d"] is not None: self.scaler_d.load_state_dict(state["scaler_d"])
+        def _build_scheduler(optimizer: optim.Optimizer, key: str) -> CosineAnnealingLR:
+            scheduler = CosineAnnealingLR(optimizer, T_max=schedule[key]["t_max"], eta_min=opt[key]["lr"] * schedule[key]["min_lr_ratio"])
+            if state is not None:
+                scheduler.load_state_dict(state[f"lr_scheduler_{key[0]}"])
+            return scheduler
+
         self.use_cosine_lr_g = schedule["generator"]["type"] == "cosine"
         self.use_cosine_lr_d = schedule["discriminator"]["type"] == "cosine"
         if self.use_cosine_lr_g:
-            self.lr_scheduler_g = CosineAnnealingLR(self.optim_g, T_max=schedule["generator"]["t_max"], eta_min=opt["generator"]["lr"] * schedule["generator"]["min_lr_ratio"])
-            if state is not None: self.lr_scheduler_g.load_state_dict(state["lr_scheduler_g"])
+            self.lr_scheduler_g = _build_scheduler(self.optim_g, "generator")
         if self.use_cosine_lr_d:
-            self.lr_scheduler_d = CosineAnnealingLR(self.optim_d, T_max=schedule["discriminator"]["t_max"], eta_min=opt["discriminator"]["lr"] * schedule["discriminator"]["min_lr_ratio"])
-            if state is not None: self.lr_scheduler_d.load_state_dict(state["lr_scheduler_d"])
+            self.lr_scheduler_d = _build_scheduler(self.optim_d, "discriminator")
 
         self.identity_loss_provider = IDEncoderProvider[loss_cfg["identity"]["provider"]]
         self.reuse_generator_identity_for_source = self.identity_loss_provider is self.generator_id_encoder_provider
@@ -567,25 +571,18 @@ class Trainer:
                                                 center_y_range_pct=occlusion["center_y_range_pct"], rotation_range_deg=occlusion["rotation_range_deg"])
         if compile_module:
             initialize_upfirdn2d()
-            self.train_g = _compile_training_callable(self.net_g if self.hq_training else self.net_g.core, compile_mode)
-            self.train_d = _compile_training_callable(self.net_d, compile_mode)
-            self.generator_id_encoder_forward = _compile_training_callable(self.generator_id_encoder, compile_mode)
-            self.identity_embeddings_forward = _compile_training_callable(self.id_loss.extract_identity_embeddings, compile_mode)
-            if self.enable_gaze_loss: self.gaze_loss_forward = _compile_training_callable(self.gaze_loss, compile_mode)
-            if self.enable_smirk_loss:
-                self.smirk_reference_forward = _compile_training_callable(self.smirk_loss.encode_reference, compile_mode)
-                self.smirk_loss_forward = _compile_training_callable(self.smirk_loss.forward_components, compile_mode)
-            if self.enable_vgg_loss: self.vgg_loss_forward = _compile_training_callable(self.vgg_loss, compile_mode)
-        else:
-            self.train_g = self.net_g if self.hq_training else self.net_g.core
-            self.train_d = self.net_d
-            self.generator_id_encoder_forward = self.generator_id_encoder
-            self.identity_embeddings_forward = self.id_loss.extract_identity_embeddings
-            if self.enable_gaze_loss: self.gaze_loss_forward = self.gaze_loss
-            if self.enable_smirk_loss:
-                self.smirk_reference_forward = self.smirk_loss.encode_reference
-                self.smirk_loss_forward = self.smirk_loss.forward_components
-            if self.enable_vgg_loss: self.vgg_loss_forward = self.vgg_loss
+        wrap = (lambda fn: _compile_training_callable(fn, compile_mode)) if compile_module else (lambda fn: fn)
+        self.train_g = wrap(self.net_g if self.hq_training else self.net_g.core)
+        self.train_d = wrap(self.net_d)
+        self.generator_id_encoder_forward = wrap(self.generator_id_encoder)
+        self.identity_embeddings_forward = wrap(self.id_loss.extract_identity_embeddings)
+        if self.enable_gaze_loss:
+            self.gaze_loss_forward = wrap(self.gaze_loss)
+        if self.enable_smirk_loss:
+            self.smirk_reference_forward = wrap(self.smirk_loss.encode_reference)
+            self.smirk_loss_forward = wrap(self.smirk_loss.forward_components)
+        if self.enable_vgg_loss:
+            self.vgg_loss_forward = wrap(self.vgg_loss)
 
         self.run_paths = RunPaths.from_root(run_dir)
         self.run_id = run_id
@@ -752,7 +749,7 @@ class Trainer:
     def _reference_identity(self, id_vectors: Tensor, identity_faces: Tensor,
                             hq_input: Tensor | None, theta_restore: Tensor | None) -> Tensor:
         if hq_input is not None:
-            faces = self.prepare_identity_encoder_faces(hq_input.float().clamp(-1., 1.), theta_restore)
+            faces = self.prepare_identity_encoder_faces(self._clamped_display(hq_input), theta_restore)
             return self.identity_embeddings_forward(faces).detach().clone()
         return id_vectors if self.reuse_generator_identity_for_source else self.identity_embeddings_forward(identity_faces)
 
@@ -791,7 +788,7 @@ class Trainer:
             id_loss = self.id_loss(identity_output, source_identity)
         self.log("id_loss", id_loss)
         total = total + id_loss
-        if self.enable_gaze_loss or self.enable_smirk_loss:
+        if self._has_geometry_loss():
             restored = self._restore_for_geometry_loss(fake, tuple(canonical.shape[-2:]), restore_grid)
             if self.enable_gaze_loss:
                 gaze = self.gaze_loss_forward(restored, canonical)
@@ -807,7 +804,7 @@ class Trainer:
             total = total + range_loss
         if self.enable_vgg_loss or self.enable_l1_loss:
             comparison = self._hq_downsample(fake, hq_input)
-            reference = hq_input.detach().float().clamp(-1., 1.) if hq_input is not None else target
+            reference = self._clamped_display(hq_input) if hq_input is not None else target
         if self.enable_vgg_loss:
             vgg_per_sample = self.vgg_loss_forward(comparison, reference)
             vgg = _reduce_reconstruction_loss(vgg_per_sample, same_mask, self.reconstruction_scope)
@@ -871,6 +868,13 @@ class Trainer:
         grad = grad.detach().float()
         return grad.abs().mean(dim=1, keepdim=True), grad
 
+    def _has_geometry_loss(self) -> bool:
+        return self.enable_gaze_loss or self.enable_smirk_loss
+
+    @staticmethod
+    def _clamped_display(image: Tensor) -> Tensor:
+        return image.detach().float().clamp(-1., 1.)
+
     def _sample_grad_maps(self, generated: Tensor, target: Tensor, canonical: Tensor, theta_restore: Tensor | None,
                           same_mask: Tensor, source_identity: Tensor, restore_grid: Tensor | None,
                           gate: Tensor | None, smirk_reference: dict[str, Tensor] | None,
@@ -879,56 +883,52 @@ class Trainer:
         # Preview gradients are not GradScaler-scaled; use FP32 for both modes.
         leaf = generated.detach().float()
         grads: list[Tensor] = []
-        def add(label: str, loss: Tensor, x: Tensor) -> None:
-            heat, grad = self.loss_grad_map(loss, x)
+
+        def add(label: str, fn: Any) -> None:
+            with torch.enable_grad():
+                x = leaf.detach().requires_grad_(True)
+                loss = fn(x)
+                if loss is None:
+                    return
+                heat, grad = self.loss_grad_map(loss, x)
             rows.append((label, heat))
             grads.append(grad)
+
         was_training = self.net_d.training
         self.net_d.eval()
         try:
-            with torch.enable_grad():
-                x = leaf.detach().requires_grad_(True)
-                add("GAN GRAD", self.gan_loss(self.net_d(x)), x)
+            add("GAN GRAD", lambda x: self.gan_loss(self.net_d(x)))
             if self.enable_wfm_loss:
-                with torch.enable_grad():
-                    x = leaf.detach().requires_grad_(True)
-                    _, features = self.net_d(x, False, True)
-                    with torch.no_grad(): _, teacher_features = self.net_d(target, False, True)
-                    add("WFM GRAD", self.wfm_loss(features, teacher_features), x)
+                with torch.no_grad():
+                    _, teacher_features = self.net_d(target, False, True)
+                add("WFM GRAD", lambda x: self.wfm_loss(self.net_d(x, False, True)[1], teacher_features))
         finally:
             self.net_d.train(was_training)
-        with torch.enable_grad():
-            x = leaf.detach().requires_grad_(True)
-            face = self.prepare_identity_encoder_faces(gate_identity_gradient(x.clamp(-1., 1.) if hq_input is not None else x, gate), theta_restore)
-            embeddings = self.identity_embeddings_forward(face)
-            add("ID GRAD", self.id_loss(embeddings, source_identity.detach()), x)
-        def restored(x: Tensor) -> Tensor:
-            return self._restore_for_geometry_loss(x, tuple(canonical.shape[-2:]), restore_grid)
+        add(
+            "ID GRAD",
+            lambda x: self.id_loss(
+                self.identity_embeddings_forward(
+                    self.prepare_identity_encoder_faces(gate_identity_gradient(x.clamp(-1., 1.) if hq_input is not None else x, gate), theta_restore)
+                ),
+                source_identity.detach(),
+            ),
+        )
+        restored = lambda x: self._restore_for_geometry_loss(x, tuple(canonical.shape[-2:]), restore_grid)
         if self.enable_gaze_loss:
-            with torch.enable_grad():
-                x = leaf.detach().requires_grad_(True)
-                add("GAZE GRAD", self.gaze_loss_forward(restored(x), canonical), x)
+            add("GAZE GRAD", lambda x: self.gaze_loss_forward(restored(x), canonical))
         if self.enable_smirk_loss:
             # Preview uses eager autograd.grad, independently of the training CUDA graphs.
-            with torch.enable_grad():
-                x = leaf.detach().requires_grad_(True)
+            def _smirk(x: Tensor) -> Tensor | None:
                 components = self.smirk_loss.forward_components(restored(x), canonical, reference_features=smirk_reference, sample_weights=weights)
-                if components: add("SMIRK GRAD", torch.stack(tuple(components.values())).sum(), x)
+                return torch.stack(tuple(components.values())).sum() if components else None
+            add("SMIRK GRAD", _smirk)
         if hq_input is not None:
-            with torch.enable_grad():
-                x = leaf.detach().requires_grad_(True)
-                add("HQ_RANGE GRAD", self._hq_range_loss(x), x)
-        reference = hq_input.detach().float().clamp(-1., 1.) if hq_input is not None else target
+            add("HQ_RANGE GRAD", self._hq_range_loss)
+        reference = self._clamped_display(hq_input) if hq_input is not None else target
         if self.enable_vgg_loss:
-            with torch.enable_grad():
-                x = leaf.detach().requires_grad_(True)
-                value = _reduce_reconstruction_loss(self.vgg_loss_forward(self._hq_downsample(x, hq_input), reference), same_mask, self.reconstruction_scope)
-                add("VGG GRAD", value, x)
+            add("VGG GRAD", lambda x: _reduce_reconstruction_loss(self.vgg_loss_forward(self._hq_downsample(x, hq_input), reference), same_mask, self.reconstruction_scope))
         if self.enable_l1_loss:
-            with torch.enable_grad():
-                x = leaf.detach().requires_grad_(True)
-                value = _reduce_reconstruction_loss(self.l1_loss(self._hq_downsample(x, hq_input), reference).flatten(1).mean(dim=1), same_mask, self.reconstruction_scope)
-                add("L1 GRAD", value, x)
+            add("L1 GRAD", lambda x: _reduce_reconstruction_loss(self.l1_loss(self._hq_downsample(x, hq_input), reference).flatten(1).mean(dim=1), same_mask, self.reconstruction_scope))
         return _format_sample_gradient_rows(rows, grads, heatmap_scale=SAMPLE_GRADIENT_HEATMAP_SCALE)
 
     def _next_training_batch(self) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]:
@@ -995,16 +995,15 @@ class Trainer:
             rows = [("SOURCE / SRC", src), ("TARGET / DST", dst), ("OUTPUT", generated), ("DST CANONICAL", canonical),
                     ("ID INPUT", NF.interpolate(id_input, size=generated.shape[-2:], mode="bilinear", align_corners=False))]
             if hq_input is not None:
-                rows.insert(2, ("HQ INPUT / LR", NF.interpolate(hq_input.float().clamp(-1., 1.), size=generated.shape[-2:], mode="bilinear", align_corners=False)))
+                rows.insert(2, ("HQ INPUT / LR", NF.interpolate(self._clamped_display(hq_input), size=generated.shape[-2:], mode="bilinear", align_corners=False)))
             if mask is not None:
                 rows.append(("MASK", mask.mul(2).sub(1).expand(-1, 3, -1, -1)))
             grid = None
-            if self.geometry_augmentation_enabled and (self.enable_gaze_loss or self.enable_smirk_loss):
+            if self.geometry_augmentation_enabled and self._has_geometry_loss():
                 grid = self._make_geometry_restore_grid(theta, dst)
-            geometry_reference = self._geometry_reference(canonical) if self.enable_gaze_loss or self.enable_smirk_loss else canonical
+            geometry_reference = self._geometry_reference(canonical) if self._has_geometry_loss() else canonical
             reference = self.smirk_loss.encode_reference(geometry_reference) if self.enable_smirk_loss else None
-            rows.extend(self._sample_grad_maps(generated, dst, geometry_reference,
-                                               theta if self.geometry_augmentation_enabled else None,
+            rows.extend(self._sample_grad_maps(generated, dst, geometry_reference, restore_theta,
                                                same_mask, source_embeddings, grid, gate, reference, weights, hq_input=hq_input))
             image = np.concatenate([_sample_row_bgr(value, label, self.batch_size) for label, value in rows], axis=0)
         self.io.submit_sample(self.completed_step, image)
@@ -1038,7 +1037,7 @@ class Trainer:
                 if self.use_cosine_lr_d: self.lr_scheduler_d.step()
                 with torch.no_grad(), autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                     source_identity = self._reference_identity(id_vectors, id_faces, hq_input, theta if self.geometry_augmentation_enabled else None)
-                geometry_reference = self._geometry_reference(canonical) if self.enable_gaze_loss or self.enable_smirk_loss else canonical
+                geometry_reference = self._geometry_reference(canonical) if self._has_geometry_loss() else canonical
                 smirk_reference = self.smirk_reference_forward(geometry_reference) if self.enable_smirk_loss else None
                 self.net_d.requires_grad_(False)
                 was_training = self.net_d.training
@@ -1050,7 +1049,7 @@ class Trainer:
                             generated, target, mask_logits = self._generate_training(dst, id_vectors, hq_input)
                     with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                         restore_grid = None
-                        if self.geometry_augmentation_enabled and (self.enable_gaze_loss or self.enable_smirk_loss):
+                        if self.geometry_augmentation_enabled and self._has_geometry_loss():
                             restore_grid = self._make_geometry_restore_grid(theta, dst)
                         g_loss = self._generator_loss(generated, target, geometry_reference, theta, same_mask, source_identity,
                                                       restore_grid, gate, smirk_reference, weights, mask_logits, mask_teacher, hq_input=hq_input)
@@ -1091,7 +1090,6 @@ def _load_run_config(paths: RunPaths) -> dict[str, Any]:
 
 
 def _canonical_generator_config(config: Mapping[str, Any]) -> dict[str, Any]:
-    from .config import _normalize_generator
     if "type" not in config:
         raise ValueError("Generator checkpoint missing type")
     return _normalize_generator({"generator": dict(config)})
@@ -1174,10 +1172,7 @@ def _publish_recovery_checkpoint(paths: RunPaths, source: Path, step: int, diges
                 raise ValueError("recovery checkpoint changed before publication")
             temporary.replace(destination)
         finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                _LOG.warning("无法清理恢复临时文件 %s", temporary, exc_info=True)
+            _remove_partial(temporary)
     write_latest(paths, destination)
     print(f"Recovered checkpoint: {destination}")
     return destination
@@ -1196,6 +1191,19 @@ def _finish_metadata(trainer: Trainer | None, paths: RunPaths, **changes: Any) -
             _LOG.warning("run 状态未能排队写入：%s", changes)
     else:
         _best_effort_metadata(paths, **changes)
+
+
+def _save_exit_checkpoint(trainer: Trainer | None, reason: str, *, announce_queued: bool = False) -> None:
+    if trainer is None or not trainer.can_save_checkpoint:
+        return
+    try:
+        if trainer.save_ckpt(wait=True):
+            if announce_queued:
+                print(f"Queued interrupted checkpoint: {trainer.completed_step}")
+        else:
+            _LOG.error("%s时无法排队保存最新检查点", reason)
+    except Exception:
+        _LOG.exception("%s检查点创建失败", reason)
 
 
 def main() -> None:
@@ -1313,23 +1321,12 @@ def main() -> None:
             finally:
                 signal.signal(signal.SIGINT, previous_handler)
         except KeyboardInterrupt:
-            if trainer is not None and trainer.can_save_checkpoint:
-                try:
-                    if trainer.save_ckpt(wait=True):
-                        print(f"Queued interrupted checkpoint: {trainer.completed_step}")
-                    else:
-                        _LOG.error("中断时无法排队保存最新检查点")
-                except Exception:
-                    _LOG.exception("中断检查点创建失败")
+            _save_exit_checkpoint(trainer, "中断", announce_queued=True)
             _finish_metadata(trainer, paths, status="interrupted")
             raise SystemExit(130) from None
         except BaseException as exc:
-            if isinstance(exc, OSError) and trainer is not None and trainer.can_save_checkpoint:
-                try:
-                    if not trainer.save_ckpt(wait=True):
-                        _LOG.error("外部 I/O 故障终止时无法排队保存最新检查点")
-                except Exception:
-                    _LOG.exception("故障终止检查点创建失败")
+            if isinstance(exc, OSError):
+                _save_exit_checkpoint(trainer, "外部 I/O 故障终止")
             _finish_metadata(trainer, paths, status="failed", error={"type": type(exc).__name__, "message": str(exc)})
             raise
         else:

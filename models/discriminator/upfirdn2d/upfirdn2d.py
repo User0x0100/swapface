@@ -17,20 +17,6 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
-def _assert_shape(tensor, ref_shape):
-    if tensor.ndim != len(ref_shape):
-        raise AssertionError(f"Wrong number of dimensions: got {tensor.ndim}, expected {len(ref_shape)}")
-    for idx, (size, ref_size) in enumerate(zip(tensor.shape, ref_shape)):
-        if ref_size is None:
-            pass
-        elif isinstance(ref_size, torch.Tensor):
-            torch._assert(torch.equal(torch.as_tensor(size), ref_size), f"Wrong size for dimension {idx}")
-        elif isinstance(size, torch.Tensor):
-            torch._assert(torch.equal(size, torch.as_tensor(ref_size)), f"Wrong size for dimension {idx}: expected {ref_size}")
-        elif size != ref_size:
-            raise AssertionError(f"Wrong size for dimension {idx}: got {size}, expected {ref_size}")
-
-
 def _parse_scaling(scaling):
     if isinstance(scaling, int):
         scaling = [scaling, scaling]
@@ -54,11 +40,9 @@ def _parse_padding(padding):
 
 
 def _get_filter_size(f: Tensor):
-
     assert isinstance(f, torch.Tensor) and f.ndim in [1, 2]
     fw = f.shape[-1]
     fh = f.shape[0]
-    _assert_shape(f, [fh, fw][: f.ndim])
     assert fw >= 1 and fh >= 1
     return fw, fh
 
@@ -252,89 +236,76 @@ def upfirdn2d(
     return x
 
 
-class UpFIRDn2d(nn.Module):
-    def __init__(self, filt_size: int = 4, scale_factor: int = 2, padding: int = 0, flip_filter: bool = False, gain: int = 1) -> None:
-        r"""Anti-aliased upsampling layer using FIR filtering.
+_BINOMIAL_FILTERS: dict[int, list[float]] = {
+    1: [1.0],
+    2: [1.0, 1.0],
+    3: [1.0, 2.0, 1.0],
+    4: [1.0, 3.0, 3.0, 1.0],
+    5: [1.0, 4.0, 6.0, 4.0, 1.0],
+    6: [1.0, 5.0, 10.0, 10.0, 5.0, 1.0],
+    7: [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0],
+}
 
-        Performs:
-            upsample → FIR filter → optional padding adjustment
 
-        This layer is commonly used in GAN generators to replace naive
-        interpolation (e.g., nearest/bilinear) with alias-free upsampling.
-
-        Filter:
-            Uses binomial (Pascal) filters:
-                filt_size=4 → [1, 3, 3, 1]
-                filt_size=5 → [1, 4, 6, 4, 1]
-            These approximate Gaussian low-pass filters.
-
-        Args:
-            filt_size:
-                Size of FIR filter kernel (1–7 supported)
-
-            scale_factor:
-                Upsampling factor (int or [x, y])
-
-            padding:
-                Additional padding applied to output
-
-            flip_filter:
-                Convolution vs correlation mode
-
-            gain:
-                Output scaling factor
-
-        Behavior:
-            - Inserts zeros between pixels (upsampling)
-            - Applies low-pass filter to remove spectral images
-            - Adjusts padding to maintain alignment
-
-        Notes:
-            - Prevents checkerboard artifacts
-            - Essential for high-quality GAN image synthesis
-            - Matches StyleGAN2 implementation
-        """
-        super().__init__()
-
-        resample_filter = {
-            1: [1.0],
-            2: [1.0, 1.0],
-            3: [1.0, 2.0, 1.0],
-            4: [1.0, 3.0, 3.0, 1.0],
-            5: [1.0, 4.0, 6.0, 4.0, 1.0],
-            6: [1.0, 5.0, 10.0, 10.0, 5.0, 1.0],
-            7: [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0],
-        }[filt_size]
-
-        resample_filter = setup_filter(resample_filter, flip_filter=flip_filter)
-        self.register_buffer("f", resample_filter, persistent=False)
-        fw, fh = _get_filter_size(resample_filter)
-
-        self.upx, self.upy = _parse_scaling(scale_factor)
-        self.downx, self.downy = _parse_scaling(1)
-        padx0, padx1, pady0, pady1 = _parse_padding(padding)
-
-        self.padx0 = padx0 + (fw + self.upx - 1) // 2
-        self.padx1 = padx1 + (fw - self.upx) // 2
-        self.pady0 = pady0 + (fh + self.upy - 1) // 2
-        self.pady1 = pady1 + (fh - self.upy) // 2
-
+class _FIRResample2d(nn.Module):
+    def _init_fir(
+        self,
+        *,
+        up: tuple[int, int],
+        down: tuple[int, int],
+        padx: tuple[int, int],
+        pady: tuple[int, int],
+        flip_filter: bool,
+        gain: int,
+    ) -> None:
+        self.upx, self.upy = up
+        self.downx, self.downy = down
+        self.padx0, self.padx1 = padx
+        self.pady0, self.pady1 = pady
         self.flip_filter = flip_filter
-        self.gain = gain * self.upx * self.upy
+        self.gain = gain
+
+    def _register_binomial_filter(self, filt_size: int, flip_filter: bool) -> tuple[int, int]:
+        resample_filter = setup_filter(_BINOMIAL_FILTERS[filt_size], flip_filter=flip_filter)
+        self.register_buffer("f", resample_filter, persistent=False)
+        return _get_filter_size(resample_filter)
 
     def forward(self, x: Tensor) -> Tensor:
-        r"""
-        Args:
-            x:           Float32/float64/float16/bfloat16 input tensor of the shape
-                        `[batch_size, num_channels, in_height, in_width]`.
-        Returns:
-            Tensor of the shape `[batch_size, num_channels, out_height, out_width]`.
-        """
+        return upfirdn2d(
+            x,
+            self.get_buffer("f"),
+            self.upx,
+            self.upy,
+            self.downx,
+            self.downy,
+            self.padx0,
+            self.padx1,
+            self.pady0,
+            self.pady1,
+            self.flip_filter,
+            self.gain,
+        )
 
-        return upfirdn2d(x, self.get_buffer("f"), self.upx, self.upy, self.downx, self.downy, self.padx0, self.padx1, self.pady0, self.pady1, self.flip_filter, self.gain)
+
+class UpFIRDn2d(_FIRResample2d):
+    """Anti-aliased upsampling layer using binomial FIR filtering (StyleGAN2)."""
+
+    def __init__(self, filt_size: int = 4, scale_factor: int = 2, padding: int = 0, flip_filter: bool = False, gain: int = 1) -> None:
+        super().__init__()
+        fw, fh = self._register_binomial_filter(filt_size, flip_filter)
+        upx, upy = _parse_scaling(scale_factor)
+        padx0, padx1, pady0, pady1 = _parse_padding(padding)
+        self._init_fir(
+            up=(upx, upy),
+            down=(1, 1),
+            padx=(padx0 + (fw + upx - 1) // 2, padx1 + (fw - upx) // 2),
+            pady=(pady0 + (fh + upy - 1) // 2, pady1 + (fh - upy) // 2),
+            flip_filter=flip_filter,
+            gain=gain * upx * upy,
+        )
 
 
-class DownFIRDn2d(nn.Module):
+class DownFIRDn2d(_FIRResample2d):
     """StyleGAN2 FIR prefilter for a following strided convolution.
 
     This module does not decimate; the convolution with ``stride=scale_factor``
@@ -358,48 +329,18 @@ class DownFIRDn2d(nn.Module):
         if type(scale_factor) is not int or scale_factor < 2:
             raise ValueError("scale_factor must be an integer >= 2")
 
-        resample_filter = {
-            1: [1.0],
-            2: [1.0, 1.0],
-            3: [1.0, 2.0, 1.0],
-            4: [1.0, 3.0, 3.0, 1.0],
-            5: [1.0, 4.0, 6.0, 4.0, 1.0],
-            6: [1.0, 5.0, 10.0, 10.0, 5.0, 1.0],
-            7: [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0],
-        }[filt_size]
-
-        resample_filter = setup_filter(resample_filter, flip_filter=flip_filter)
-        self.register_buffer("f", resample_filter, persistent=False)
-        fw, fh = _get_filter_size(resample_filter)
-        self.upx, self.upy = _parse_scaling(1)
-        self.downx, self.downy = _parse_scaling(1)
+        fw, fh = self._register_binomial_filter(filt_size, flip_filter)
         padx0, padx1, pady0, pady1 = _parse_padding(padding)
-
         # FIR padding for the next stride-`scale_factor` convolution.
         px = fw - scale_factor + conv_kernel_size - 1
         py = fh - scale_factor + conv_kernel_size - 1
-        self.padx0 = padx0 + (px + 1) // 2
-        self.padx1 = padx1 + px // 2
-        self.pady0 = pady0 + (py + 1) // 2
-        self.pady1 = pady1 + py // 2
-
-        self.flip_filter = flip_filter
-        self.gain = gain
-
-    def forward(self, x: Tensor) -> Tensor:
-        return upfirdn2d(
-            x,
-            self.get_buffer("f"),
-            self.upx,
-            self.upy,
-            self.downx,
-            self.downy,
-            self.padx0,
-            self.padx1,
-            self.pady0,
-            self.pady1,
-            self.flip_filter,
-            self.gain,
+        self._init_fir(
+            up=(1, 1),
+            down=(1, 1),
+            padx=(padx0 + (px + 1) // 2, padx1 + px // 2),
+            pady=(pady0 + (py + 1) // 2, pady1 + py // 2),
+            flip_filter=flip_filter,
+            gain=gain,
         )
 
 

@@ -127,11 +127,6 @@ VGG_LAYER_NAMES = {
 }
 
 
-def get_supported_vgg_types() -> tuple[str, ...]:
-    """返回当前特征提取器支持的 torchvision VGG 型号。"""
-    return tuple(VGG_LAYER_NAMES)
-
-
 def get_vgg_layer_names(vgg_type: str) -> tuple[str, ...]:
     """返回指定 VGG 型号的可选特征层名称，顺序与网络执行顺序一致。
 
@@ -165,12 +160,7 @@ class VGGFeatureExtractor(nn.Module):
         if not layer_names:
             raise ValueError("layer_names must not be empty")
 
-        try:
-            available_layer_names = VGG_LAYER_NAMES[vgg_type]
-        except KeyError as exc:
-            supported = ", ".join(VGG_LAYER_NAMES)
-            raise ValueError(f"Unsupported VGG type: {vgg_type!r}. Supported types: {supported}") from exc
-
+        available_layer_names = get_vgg_layer_names(vgg_type)
         unknown_layers = [name for name in layer_names if name not in available_layer_names]
         if unknown_layers:
             raise ValueError(f"Unknown {vgg_type} layer names: {unknown_layers}")

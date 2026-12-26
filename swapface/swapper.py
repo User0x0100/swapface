@@ -1,5 +1,4 @@
 import argparse
-import random
 import time
 from pathlib import Path
 
@@ -19,18 +18,14 @@ from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 from misc.models.retinaface import RetinaFace, extract_landmarks
 
 from .contracts import ONNX_CONTRACT
-from .inference import (get_arcface_alignment_template, get_ffhq_alignment_template, load_generator,
-                        load_hq_refiner, validate_hq_attachment)
-
-
-def _configure_swapper_runtime() -> None:
-    random.seed(42)
-    torch.manual_seed(42)
-    torch.set_float32_matmul_precision("highest")
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cuda.matmul.allow_tf32 = False
+from .inference import (
+    configure_deterministic_inference_runtime,
+    get_arcface_alignment_template,
+    get_ffhq_alignment_template,
+    load_generator,
+    load_hq_refiner,
+    validate_hq_attachment,
+)
 
 
 class SwapFace:
@@ -52,62 +47,7 @@ class SwapFace:
         self.has_fused_hq = False
 
         if self.is_onnx:
-            import onnxruntime as ort
-
-            sess_options = ort.SessionOptions()
-            providers: list[str | tuple[str, dict[str, object]]] = ["CPUExecutionProvider"]
-            self.ort_device_id = 0
-            if self.device.type == "cuda":
-                if "CUDAExecutionProvider" not in ort.get_available_providers():
-                    raise RuntimeError("ONNX Runtime 未提供 CUDAExecutionProvider，不能以 CUDA 模式加载 ONNX")
-                self.ort_device_id = self.device.index if self.device.index is not None else torch.cuda.current_device()
-                # CUDA 模式不允许算子静默回退 CPU；否则性能回归很难被测试发现。
-                sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-                providers = [
-                    (
-                        "CUDAExecutionProvider",
-                        {
-                            "device_id": self.ort_device_id,
-                            "use_tf32": 0,
-                            "user_compute_stream": str(torch.cuda.current_stream(self.device).cuda_stream),
-                        },
-                    )
-                ]
-            self.ort_session = ort.InferenceSession(str(model_path), providers=providers, sess_options=sess_options)
-            metadata = self.ort_session.get_modelmeta().custom_metadata_map
-            self.has_fused_hq = metadata.get("swapface.hq.enabled") == "true"
-            if self.has_fused_hq and hq_checkpoint is not None:
-                raise ValueError("ONNX already contains HQRefiner; do not attach it again")
-            self.face_alignment = metadata.get("swapface.face_alignment")
-            if self.face_alignment not in ("ffhq", "arcface"):
-                raise ValueError(f"ONNX 对齐类型无效：{self.face_alignment!r}")
-            for key, expected in (ONNX_CONTRACT | {"swapface.face_alignment": self.face_alignment, "swapface.kind": "generator"}).items():
-                if metadata.get(key) != expected:
-                    raise ValueError(f"ONNX 推理约定不匹配：{key}={metadata.get(key)!r}，请用当前 export.py 重新导出")
-            try:
-                self.id_encoder_provider = IDEncoderProvider[metadata["swapface.provider"]]
-                self.training_step = int(metadata["swapface.step"])
-            except (KeyError, ValueError) as error:
-                raise ValueError("ONNX 缺少有效的身份编码器或 step 信息，请重新导出") from error
-            self.ort_layout = metadata.get("swapface.layout")
-            if self.ort_layout not in {"NHWC", "NCHW"}:
-                raise ValueError("ONNX 缺少有效的图像布局，请重新导出")
-            inputs = {item.name: item for item in self.ort_session.get_inputs()}
-            outputs = self.ort_session.get_outputs()
-            if set(inputs) != {"faces", "identity"} or len(outputs) != 1 or outputs[0].name != "swapped_faces":
-                raise ValueError("ONNX 输入/输出不符合当前导出接口")
-            shape = inputs["faces"].shape
-            if len(shape) != 4 or any(not isinstance(value, int) or value <= 0 for value in shape):
-                raise ValueError(f"ONNX 图像输入必须为固定的四维正整数形状，实际为 {shape}")
-            if self.ort_layout == "NHWC":
-                self.ort_batch_size, height, width, channels = shape
-            else:
-                self.ort_batch_size, channels, height, width = shape
-            if channels != 3 or height != width or inputs["identity"].shape != [self.ort_batch_size, 512]:
-                raise ValueError("ONNX 要求方形 RGB 图像和同 batch 的 512 维身份特征")
-            if outputs[0].shape != shape or any(item.type != "tensor(float)" for item in [*inputs.values(), *outputs]):
-                raise ValueError("ONNX 要求 FP32 输入输出，且输出图像形状与输入一致")
-            self.img_resolution = height
+            self._init_onnx_session(model_path, hq_checkpoint)
         else:
             net_g, self.id_encoder_provider, self.training_step = load_generator(model_path)
             self.img_resolution = net_g.network_cfg["img_resolution"]
@@ -136,6 +76,62 @@ class SwapFace:
             if self.face_alignment == "ffhq"
             else make_arcface128_to_arcface112_grid(self.img_resolution, 1, self.device)
         )
+
+    def _init_onnx_session(self, model_path: str, hq_checkpoint: str | Path | None) -> None:
+        import onnxruntime as ort
+
+        sess_options = ort.SessionOptions()
+        providers: list[str | tuple[str, dict[str, object]]] = ["CPUExecutionProvider"]
+        self.ort_device_id = 0
+        if self.device.type == "cuda":
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                raise RuntimeError("ONNX Runtime 未提供 CUDAExecutionProvider，不能以 CUDA 模式加载 ONNX")
+            self.ort_device_id = self.device.index if self.device.index is not None else torch.cuda.current_device()
+            # CUDA 模式不允许算子静默回退 CPU；否则性能回归很难被测试发现。
+            sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            providers = [(
+                "CUDAExecutionProvider",
+                {
+                    "device_id": self.ort_device_id,
+                    "use_tf32": 0,
+                    "user_compute_stream": str(torch.cuda.current_stream(self.device).cuda_stream),
+                },
+            )]
+        self.ort_session = ort.InferenceSession(str(model_path), providers=providers, sess_options=sess_options)
+        metadata = self.ort_session.get_modelmeta().custom_metadata_map
+        self.has_fused_hq = metadata.get("swapface.hq.enabled") == "true"
+        if self.has_fused_hq and hq_checkpoint is not None:
+            raise ValueError("ONNX already contains HQRefiner; do not attach it again")
+        self.face_alignment = metadata.get("swapface.face_alignment")
+        if self.face_alignment not in ("ffhq", "arcface"):
+            raise ValueError(f"ONNX 对齐类型无效：{self.face_alignment!r}")
+        for key, expected in (ONNX_CONTRACT | {"swapface.face_alignment": self.face_alignment, "swapface.kind": "generator"}).items():
+            if metadata.get(key) != expected:
+                raise ValueError(f"ONNX 推理约定不匹配：{key}={metadata.get(key)!r}，请用当前 export.py 重新导出")
+        try:
+            self.id_encoder_provider = IDEncoderProvider[metadata["swapface.provider"]]
+            self.training_step = int(metadata["swapface.step"])
+        except (KeyError, ValueError) as error:
+            raise ValueError("ONNX 缺少有效的身份编码器或 step 信息，请重新导出") from error
+        self.ort_layout = metadata.get("swapface.layout")
+        if self.ort_layout not in {"NHWC", "NCHW"}:
+            raise ValueError("ONNX 缺少有效的图像布局，请重新导出")
+        inputs = {item.name: item for item in self.ort_session.get_inputs()}
+        outputs = self.ort_session.get_outputs()
+        if set(inputs) != {"faces", "identity"} or len(outputs) != 1 or outputs[0].name != "swapped_faces":
+            raise ValueError("ONNX 输入/输出不符合当前导出接口")
+        shape = inputs["faces"].shape
+        if len(shape) != 4 or any(not isinstance(value, int) or value <= 0 for value in shape):
+            raise ValueError(f"ONNX 图像输入必须为固定的四维正整数形状，实际为 {shape}")
+        if self.ort_layout == "NHWC":
+            self.ort_batch_size, height, width, channels = shape
+        else:
+            self.ort_batch_size, channels, height, width = shape
+        if channels != 3 or height != width or inputs["identity"].shape != [self.ort_batch_size, 512]:
+            raise ValueError("ONNX 要求方形 RGB 图像和同 batch 的 512 维身份特征")
+        if outputs[0].shape != shape or any(item.type != "tensor(float)" for item in [*inputs.values(), *outputs]):
+            raise ValueError("ONNX 要求 FP32 输入输出，且输出图像形状与输入一致")
+        self.img_resolution = height
 
     @torch.inference_mode()
     def extract_identity_embedding(self, image_path: str | Path) -> Tensor:
@@ -180,6 +176,12 @@ class SwapFace:
                 return self.hq(swapped, faces).float()
         return self._swap_base_faces(faces, identity_embedding)
 
+    def _to_ort_layout(self, faces: Tensor) -> Tensor:
+        return faces.permute(0, 2, 3, 1).contiguous() if self.ort_layout == "NHWC" else faces.contiguous()
+
+    def _from_ort_layout(self, swapped: Tensor) -> Tensor:
+        return swapped.permute(0, 3, 1, 2).contiguous() if self.ort_layout == "NHWC" else swapped
+
     def _swap_base_faces(self, faces: Tensor, identity_embedding: Tensor) -> Tensor:
         if not self.is_onnx:
             identity_batch = identity_embedding.expand(faces.size(0), -1)
@@ -189,8 +191,7 @@ class SwapFace:
         if self.device.type == "cuda":
             return self._swap_faces_onnx_cuda(faces, identity_embedding)
 
-        images = faces.permute(0, 2, 3, 1).contiguous() if self.ort_layout == "NHWC" else faces.contiguous()
-        images_np = images.numpy()
+        images_np = self._to_ort_layout(faces).numpy()
         identity_np = np.repeat(identity_embedding.numpy(), self.ort_batch_size, axis=0)
         results = []
         for start in range(0, len(images_np), self.ort_batch_size):
@@ -200,12 +201,11 @@ class SwapFace:
                 batch = np.concatenate((batch, np.repeat(batch[-1:], self.ort_batch_size - count, axis=0)))
             result = self.ort_session.run(["swapped_faces"], {"faces": np.ascontiguousarray(batch), "identity": identity_np})[0]
             results.append(result[:count])
-        swapped = torch.from_numpy(np.concatenate(results))
-        return swapped.permute(0, 3, 1, 2).contiguous() if self.ort_layout == "NHWC" else swapped
+        return self._from_ort_layout(torch.from_numpy(np.concatenate(results)))
 
     def _swap_faces_onnx_cuda(self, faces: Tensor, identity_embedding: Tensor) -> Tensor:
         """使用 IOBinding 让 ORT 直接读写 CUDA Tensor，避免热路径经过 CPU/NumPy。"""
-        images = faces.permute(0, 2, 3, 1).contiguous() if self.ort_layout == "NHWC" else faces.contiguous()
+        images = self._to_ort_layout(faces)
         identity_batch = identity_embedding.expand(self.ort_batch_size, -1).contiguous()
         swapped = torch.empty_like(images)
 
@@ -219,37 +219,17 @@ class SwapFace:
                 padded_input = torch.empty((self.ort_batch_size, *images.shape[1:]), device=self.device, dtype=torch.float32)
                 padded_input[:count].copy_(input_batch)
                 padded_input[count:].copy_(input_batch[-1:].expand(self.ort_batch_size - count, *input_batch.shape[1:]))
-                bound_input = padded_input
-                bound_output = torch.empty_like(padded_input)
+                bound_input, bound_output = padded_input, torch.empty_like(padded_input)
             else:
-                bound_input = input_batch
-                bound_output = output_batch
+                bound_input, bound_output = input_batch, output_batch
 
             io_binding = self.ort_session.io_binding()
-            io_binding.bind_input(
-                "faces",
-                "cuda",
-                self.ort_device_id,
-                np.float32,
-                tuple(bound_input.shape),
-                bound_input.data_ptr(),
-            )
-            io_binding.bind_input(
-                "identity",
-                "cuda",
-                self.ort_device_id,
-                np.float32,
-                tuple(identity_batch.shape),
-                identity_batch.data_ptr(),
-            )
-            io_binding.bind_output(
-                "swapped_faces",
-                "cuda",
-                self.ort_device_id,
-                np.float32,
-                tuple(bound_output.shape),
-                bound_output.data_ptr(),
-            )
+            for bind, name, tensor in (
+                (io_binding.bind_input, "faces", bound_input),
+                (io_binding.bind_input, "identity", identity_batch),
+                (io_binding.bind_output, "swapped_faces", bound_output),
+            ):
+                bind(name, "cuda", self.ort_device_id, np.float32, tuple(tensor.shape), tensor.data_ptr())
             io_binding.synchronize_inputs()
             self.ort_session.run_with_iobinding(io_binding)
             io_binding.synchronize_outputs()
@@ -257,7 +237,7 @@ class SwapFace:
             if count < self.ort_batch_size:
                 output_batch.copy_(bound_output[:count])
 
-        return swapped.permute(0, 3, 1, 2).contiguous() if self.ort_layout == "NHWC" else swapped
+        return self._from_ort_layout(swapped)
 
     @staticmethod
     def _make_preview(original_frames: Tensor, swapped_faces: Tensor, grid_theta: Tensor, segment_lengths: list[int]) -> Tensor:
@@ -422,7 +402,7 @@ class SwapFace:
 
 
 def main() -> None:
-    _configure_swapper_runtime()
+    configure_deterministic_inference_runtime()
     parser = argparse.ArgumentParser(description="使用当前 checkpoint 或配套 ONNX 预览视频换脸")
     parser.add_argument("--model", required=True, help="当前训练 checkpoint，或当前 export.py 导出的 ONNX")
     parser.add_argument("--hq", "--hq-model", "--hq-checkpoint", dest="hq_checkpoint", help="可选独立 HQRefiner checkpoint；已合并 HQ 的 ONNX 不需要指定")

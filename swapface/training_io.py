@@ -80,6 +80,14 @@ def _remove_partial(path: Path) -> None:
         _LOG.warning("无法清理临时文件 %s", path, exc_info=True)
 
 
+def _remove_recovery_file(path: Path) -> None:
+    _remove_partial(path)
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+
+
 def persist_recovery_snapshot(snapshot: dict[str, Any]) -> Path:
     """通用本地恢复文件，仅在正常目标不可用时写入，不改变 run/latest。"""
     target = Path(tempfile.mkdtemp(prefix="swapface-recovery-")) / f"step_{snapshot['step']:09d}.pth"
@@ -88,11 +96,7 @@ def persist_recovery_snapshot(snapshot: dict[str, Any]) -> Path:
         torch.save(snapshot, temporary)
         temporary.replace(target)
     except BaseException:
-        _remove_partial(temporary)
-        try:
-            target.parent.rmdir()
-        except OSError:
-            pass
+        _remove_recovery_file(temporary)
         raise
     return target
 
@@ -297,11 +301,7 @@ class TrainingIO:
                             _LOG.warning("检查点 I/O 恢复，已落盘 step=%d", step)
                         self.checkpoint_error_since = None
                         if recovery is not None:
-                            _remove_partial(recovery)
-                            try:
-                                recovery.parent.rmdir()
-                            except OSError:
-                                pass
+                            _remove_recovery_file(recovery)
                         break
                     except Exception as error:
                         if isinstance(error, CheckpointConflictError):

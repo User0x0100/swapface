@@ -12,8 +12,6 @@ from misc.models.smirk import SMIRKEncoder
 
 
 class SMIRKMotionLoss(nn.Module):
-    COMPONENTS = ("pose", "expression", "jaw", "eyelid")
-
     def __init__(
         self,
         *,

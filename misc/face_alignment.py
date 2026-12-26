@@ -1,14 +1,9 @@
 from math import ceil, hypot
-from pathlib import Path
 from typing import overload
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-
-from .models.id_encoder import get_alignment_template
-from .models.retinaface import RetinaFace, extract_landmarks
-from .utils import ImageDirectory
 
 # FFHQ 512 canonical coordinates -> InsightFace ArcFace 112 canonical coordinates.
 # The linear part is scaled at runtime for the actual square FFHQ input resolution;
@@ -69,18 +64,6 @@ def make_ffhq_to_arcface_112_grid(input_size: int, batch_size: int, device: torc
     a, b, _ = FFHQ_TO_ARCFACE_112_AFFINE_512[0]
     samples = 1 if max_scale is None else max(1, ceil(input_size / (512.0 * hypot(a, b)) * max_scale))
     return _fixed_alignment_grid(affine, input_size, 112, batch_size, samples=samples)
-
-
-def make_arcface112_to_arcface128_grid(input_size: int, output_size: int, batch_size: int, device: torch.device) -> Tensor:
-    """已按 112 模板对齐的 SRC -> 128 模板体系，保持 ID 输入分支不变。"""
-    if input_size <= 0 or output_size <= 0:
-        raise ValueError("input_size/output_size 必须为正数")
-    scale = (112.0 / input_size) * (output_size / 128.0)
-    affine = torch.tensor(
-        ((scale, 0.0, 8.0 * output_size / 128.0), (0.0, scale, 0.0)),
-        device=device, dtype=torch.float32,
-    )
-    return _fixed_alignment_grid(affine, input_size, output_size, batch_size)
 
 
 def make_arcface128_to_arcface112_grid(input_size: int, batch_size: int, device: torch.device, *,
@@ -198,22 +181,6 @@ def ffhq_to_arcface_112(images: Tensor, grid: Tensor, *, padding_mode: str = "bo
         raise ValueError(f"不支持的 padding_mode：{padding_mode}")
 
     return sample_affine_area(images, grid, (112, 112), padding_mode=padding_mode)
-
-
-def center_crop_and_resize(images: Tensor, crop_fraction: float = 0.102) -> Tensor:
-    """Crop the same fraction from each edge and resize back to the input size."""
-    if images.ndim != 4:
-        raise ValueError(f"img must be NCHW, got shape={tuple(images.shape)}")
-    if not 0.0 <= crop_fraction < 0.5:
-        raise ValueError(f"crop_fraction must be in [0, 0.5), got {crop_fraction}")
-
-    _, _, height, width = images.shape
-    crop_h = int(height * crop_fraction)
-    crop_w = int(width * crop_fraction)
-
-    cropped = images[:, :, crop_h : height - crop_h, crop_w : width - crop_w]
-
-    return F.interpolate(cropped, size=(height, width), mode="bilinear", align_corners=False)
 
 
 def compute_similarity_transform(src_points: Tensor, dst_points: Tensor) -> Tensor:
@@ -524,144 +491,3 @@ def restore_faces_to_original(
         return original_images
 
     return result
-
-
-class _FaceExtractorBase:
-    def __init__(
-        self,
-        batch_size: int = 16,
-        output_size: int = 512,
-        confidence_threshold: float = 0.99,
-        iou_threshold: float = 0.2,
-        min_face_size: tuple[int, int] = (256, 256),
-        device: str | torch.device = "cuda",
-        use_mobilenet: bool = False,
-    ) -> None:
-        if batch_size <= 0:
-            raise ValueError("batch_size must be greater than 0")
-        if output_size <= 0:
-            raise ValueError("output_size must be greater than 0")
-
-        self.device = torch.device(device)
-        self.face_detector = RetinaFace(use_mobilenet=use_mobilenet).to(device=self.device).eval()
-
-        alignment_template = get_alignment_template(output_size)
-        self.alignment_template = torch.as_tensor(alignment_template, device=self.device, dtype=torch.float32)
-
-        self.confidence_threshold = confidence_threshold
-        self.iou_threshold = iou_threshold
-        self.min_face_size = min_face_size
-        self.batch_size = batch_size
-        self.output_size = output_size
-
-    def align(self, images: Tensor | list[Tensor] | tuple[Tensor, ...]) -> tuple[Tensor, Tensor, list[int]]:
-        detections, segment_lengths = self.face_detector.detect(
-            images,
-            confidence_threshold=self.confidence_threshold,
-            iou_threshold=self.iou_threshold,
-            min_face_size=self.min_face_size,
-        )
-        source_landmarks = extract_landmarks(detections)
-        aligned_faces, grid_theta = align_faces(
-            images,
-            source_landmarks,
-            segment_lengths,
-            self.alignment_template,
-            self.output_size,
-        )
-        return aligned_faces, grid_theta, segment_lengths
-
-
-class VideoFaceExtractor(_FaceExtractorBase):
-    def __init__(
-        self,
-        video_path: str | Path,
-        batch_size: int = 16,
-        output_size: int = 512,
-        confidence_threshold: float = 0.99,
-        iou_threshold: float = 0.2,
-        min_face_size: tuple[int, int] = (256, 256),
-        device: str | torch.device = "cuda",
-        use_mobilenet: bool = False,
-    ) -> None:
-        super().__init__(
-            batch_size=batch_size,
-            output_size=output_size,
-            confidence_threshold=confidence_threshold,
-            iou_threshold=iou_threshold,
-            min_face_size=min_face_size,
-            device=device,
-            use_mobilenet=use_mobilenet,
-        )
-        if not Path(video_path).exists():
-            raise FileNotFoundError(video_path)
-
-        from torchcodec.decoders import VideoDecoder
-
-        self.decoder = VideoDecoder(video_path, device=self.device)
-
-    @property
-    def frame_count(self) -> int:
-        return len(self.decoder)
-
-    def __len__(self) -> int:
-        return ceil(self.frame_count / self.batch_size)
-
-    def __iter__(self):
-        total_frames = self.frame_count
-
-        for i in range(0, total_frames, self.batch_size):
-            j = min(i + self.batch_size, total_frames)
-
-            batch_frames = self.decoder[i:j].data.to(device=self.device, dtype=torch.float)  # [0.0, 255.0]
-            aligned_faces, grid_theta, segment_lengths = self.align(batch_frames)
-            frame_count = j - i
-            yield batch_frames, aligned_faces, grid_theta, segment_lengths, frame_count
-
-
-class ImageDirectoryFaceExtractor(_FaceExtractorBase):
-    def __init__(
-        self,
-        folder: str | Path,
-        batch_size: int = 16,
-        output_size: int = 512,
-        confidence_threshold: float = 0.99,
-        iou_threshold: float = 0.2,
-        min_face_size: tuple[int, int] = (256, 256),
-        device: str | torch.device = "cuda",
-        use_mobilenet: bool = False,
-    ) -> None:
-        super().__init__(
-            batch_size=batch_size,
-            output_size=output_size,
-            confidence_threshold=confidence_threshold,
-            iou_threshold=iou_threshold,
-            min_face_size=min_face_size,
-            device=device,
-            use_mobilenet=use_mobilenet,
-        )
-
-        self.image_folder = ImageDirectory(folder)
-
-    @property
-    def image_count(self) -> int:
-        return len(self.image_folder)
-
-    def __len__(self) -> int:
-        return ceil(self.image_count / self.batch_size)
-
-    def __iter__(self):
-        for images, stems in self.image_folder.iter_tensor_batches(
-            batch_size=self.batch_size,
-            return_stem=True,
-            device=self.device,
-            dtype=torch.float,
-        ):
-            aligned_faces, grid_theta, segment_lengths = self.align(images)
-            image_count = len(segment_lengths)
-            yield images, stems, aligned_faces, grid_theta, segment_lengths, image_count
-
-
-if __name__ == "__main__":
-    pass
-    # FaceAlign("/opt/share/deepfake/dataset_1/vggface2_hq512/", batch_size=64).process()

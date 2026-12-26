@@ -55,7 +55,8 @@ from .dataloader_common import (
     prepare_source_identity_faces,
     read_pair_with_retry,
     source_identity_mode,
-    validate_range,
+    validate_geometry_ranges,
+    validate_loader_common_args,
 )
 
 
@@ -102,13 +103,9 @@ def _constant_or_random_uniform(value_range: FloatRange):
 
 
 def _random_affine_matrices(img_resolution: int, rotation_range: FloatRange, scale_factor_range: FloatRange, tx_range: FloatRange, ty_range: FloatRange):
-    rotation_range = validate_range("rotation_range", rotation_range)
-    scale_factor_range = validate_range("scale_factor_range", scale_factor_range)
-    tx_range = validate_range("tx_range", tx_range)
-    ty_range = validate_range("ty_range", ty_range)
-
-    if scale_factor_range[0] <= 0.0:
-        raise ValueError(f"scale_factor_range 必须为正数范围，实际为 {scale_factor_range}")
+    rotation_range, scale_factor_range, tx_range, ty_range = validate_geometry_ranges(
+        rotation_range, scale_factor_range, tx_range, ty_range
+    )
 
     center = img_resolution * 0.5
     angle = _constant_or_random_uniform(rotation_range)
@@ -230,27 +227,19 @@ def create_dataloader_pipeline(
         ``prefetch_queue_depth``、``py_num_workers`` 等 DALI Pipeline 构造参数；这些参数
         不属于本函数签名，但可以在调用 ``create_dataloader_pipeline(...)`` 时直接传入。
     """
-    if img_resolution <= 0:
-        raise ValueError(f"img_resolution 必须为正数，实际为 {img_resolution}")
-    if alignment not in ("ffhq", "arcface"):
-        raise ValueError(f"生成对齐标准无效：{alignment!r}")
-    if reader_prefetch_queue_depth <= 0:
-        raise ValueError(f"reader_prefetch_queue_depth 必须为正数，实际为 {reader_prefetch_queue_depth}")
-    for name, value in (("brightness", brightness), ("contrast", contrast), ("saturation", saturation), ("flip_prob", flip_prob), ("same_prob", same_prob)):
-        if not np.isfinite(value):
-            raise ValueError(f"{name} 必须为有限数值，实际为 {value}")
-    if min(brightness, contrast, saturation) < 0.0:
-        raise ValueError("brightness/contrast/saturation 不能为负数")
-    if not 0.0 <= flip_prob <= 1.0:
-        raise ValueError(f"flip_prob 必须位于 [0, 1]，实际为 {flip_prob}")
-    if not 0.0 <= same_prob <= 1.0:
-        raise ValueError(f"same_prob 必须位于 [0, 1]，实际为 {same_prob}")
-    rotation_range = validate_range("rotation_range", rotation_range)
-    scale_factor_range = validate_range("scale_factor_range", scale_factor_range)
-    tx_range = validate_range("tx_range", tx_range)
-    ty_range = validate_range("ty_range", ty_range)
-    if scale_factor_range[0] <= 0.0:
-        raise ValueError("scale_factor_range 必须为正数范围")
+    validate_loader_common_args(
+        img_resolution=img_resolution,
+        alignment=alignment,
+        reader_prefetch_queue_depth=reader_prefetch_queue_depth,
+        brightness=brightness,
+        contrast=contrast,
+        saturation=saturation,
+        flip_prob=flip_prob,
+        same_prob=same_prob,
+    )
+    rotation_range, scale_factor_range, tx_range, ty_range = validate_geometry_ranges(
+        rotation_range, scale_factor_range, tx_range, ty_range
+    )
     apply_geometry = not is_identity_geometry(rotation_range, scale_factor_range, tx_range, ty_range)
 
     parallel = Pipeline.current().py_num_workers > 0
@@ -274,34 +263,36 @@ def create_dataloader_pipeline(
     src_image = _decode(src_raw, decoder_backend, decoder_hw_load)
     dst_image = _decode(dst_raw, decoder_backend, decoder_hw_load)
 
+    def _resize(image, size: int, roi: tuple | None = None):
+        kwargs = {"device": "gpu", "size": size, "dtype": DALIDataType.FLOAT, "interp_type": DALIInterpType.INTERP_LANCZOS3}
+        if roi is not None:
+            kwargs.update(roi_start=roi[0], roi_end=roi[1], roi_relative=True, antialias=True)
+        return fn.resize(image, **kwargs)
+
     if alignment == "arcface":
         # ROI 以原图尺寸为基准，直接完成固定 FFHQ->ArcFace128 和输出尺寸的抗混叠采样。
         # 112 teacher 分支也从原图独立采样，绝不经过生成图缩放。
         # 纯 FFHQ 或纯 ArcFace（且无 same pair）使用静态 ROI，避免逐样本构造动态参数。
         ffhq_roi, native_arcface_roi = generation_alignment_rois(img_resolution)
         if source_alignments == {"ffhq"}:
-            src_start, src_end = _roi_in_dali_order(ffhq_roi)
-            id_start, id_end = _roi_in_dali_order(FFHQ_TO_ARCFACE112_ROI)
+            src_roi = _roi_in_dali_order(ffhq_roi)
+            id_roi = _roi_in_dali_order(FFHQ_TO_ARCFACE112_ROI)
         elif source_alignments == {"arcface"}:
             # same pair 的 src 来自 FFHQ dst；只要 same_prob>0，就不能使用 ArcFace 静态 ROI。
-            src_start, src_end = _roi_in_dali_order(native_arcface_roi)
-            id_start, id_end = (0.0, 0.0), (1.0, 1.0)
+            src_roi = _roi_in_dali_order(native_arcface_roi)
+            id_roi = ((0.0, 0.0), (1.0, 1.0))
         else:
-            src_start, src_end = _select_source_roi(src_arcface_mask, ffhq_roi, native_arcface_roi)
-            id_start, id_end = _select_source_roi(src_arcface_mask, FFHQ_TO_ARCFACE112_ROI, (0.0, 0.0, 1.0, 1.0))
-        src_arcface_faces = fn.resize(src_image, device="gpu", size=112, dtype=DALIDataType.FLOAT, interp_type=DALIInterpType.INTERP_LANCZOS3,
-                                      roi_start=id_start, roi_end=id_end, roi_relative=True, antialias=True)
-        src_image = fn.resize(src_image, device="gpu", size=img_resolution, dtype=DALIDataType.FLOAT, interp_type=DALIInterpType.INTERP_LANCZOS3,
-                              roi_start=src_start, roi_end=src_end, roi_relative=True, antialias=True)
-        dst_start, dst_end = _roi_in_dali_order(ffhq_roi)
-        dst_image = fn.resize(dst_image, device="gpu", size=img_resolution, dtype=DALIDataType.FLOAT, interp_type=DALIInterpType.INTERP_LANCZOS3,
-                              roi_start=dst_start, roi_end=dst_end, roi_relative=True, antialias=True)
+            src_roi = _select_source_roi(src_arcface_mask, ffhq_roi, native_arcface_roi)
+            id_roi = _select_source_roi(src_arcface_mask, FFHQ_TO_ARCFACE112_ROI, (0.0, 0.0, 1.0, 1.0))
+        src_arcface_faces = _resize(src_image, 112, id_roi)
+        src_image = _resize(src_image, img_resolution, src_roi)
+        dst_image = _resize(dst_image, img_resolution, _roi_in_dali_order(ffhq_roi))
     else:
         # FFHQ 快速路径保持原样，无固定对齐仿射和额外重采样。
         if identity_mode != "ffhq":
-            src_arcface_faces = fn.resize(src_image, device="gpu", size=112, dtype=DALIDataType.FLOAT, interp_type=DALIInterpType.INTERP_LANCZOS3)
-        src_image = fn.resize(src_image, device="gpu", size=img_resolution, dtype=DALIDataType.FLOAT, interp_type=DALIInterpType.INTERP_LANCZOS3)
-        dst_image = fn.resize(dst_image, device="gpu", size=img_resolution, dtype=DALIDataType.FLOAT, interp_type=DALIInterpType.INTERP_LANCZOS3)
+            src_arcface_faces = _resize(src_image, 112)
+        src_image = _resize(src_image, img_resolution)
+        dst_image = _resize(dst_image, img_resolution)
 
     if flip_prob > 0.0:
         src_flip = fn.random.coin_flip(probability=flip_prob, dtype=DALIDataType.INT32)
@@ -367,7 +358,6 @@ class _DALITrainingDataLoader:
 
         if alignment not in ("ffhq", "arcface"):
             raise ValueError(f"生成对齐标准无效：{alignment!r}")
-        self.alignment = alignment
         self.identity_mode = source_identity_mode(src, config.get("same_prob", 0.2), alignment)
         device_id = device.index if device.index is not None else torch.cuda.current_device()
         pipe = create_dataloader_pipeline(

@@ -9,6 +9,20 @@ from .upfirdn2d import DownFIRDn2d
 INSTANCE_NORM_RESIDUAL_MIN_RESOLUTION = 4
 
 
+def _channel_schedule(base_ch: int, max_ch: int, num_down: int) -> list[int]:
+    return [min(max_ch, base_ch * (2**level)) for level in range(num_down + 1)]
+
+
+def _validate_image_input(x: Tensor, network_cfg: dict[str, int]) -> None:
+    expected = (
+        network_cfg.get("img_channels", 3),
+        network_cfg["img_resolution"],
+        network_cfg["img_resolution"],
+    )
+    if x.ndim != 4 or tuple(x.shape[1:]) != expected:
+        raise ValueError(f"x 必须为 [B,{expected[0]},{expected[1]},{expected[2]}]，实际为 {tuple(x.shape)}")
+
+
 class MinibatchStdLayer(nn.Module):
     def __init__(self, group_size: int = 4, num_channels: int = 1) -> None:
         super().__init__()
@@ -77,7 +91,7 @@ class FIRMinibatchStdDiscriminator(nn.Module):
         self.network_cfg = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
 
         num_down = int(math.log2(img_resolution)) - 2
-        channels = [min(max_ch, base_ch * (2**level)) for level in range(num_down + 1)]
+        channels = _channel_schedule(base_ch, max_ch, num_down)
 
         self.from_rgb = nn.Conv2d(img_channels, channels[0], kernel_size=1)
         self.down_blocks = nn.ModuleList([FIRDownBlock(channels[index], channels[index + 1]) for index in range(num_down)])
@@ -116,13 +130,7 @@ class FIRMinibatchStdDiscriminator(nn.Module):
         split_minibatch_std: bool = False,
         return_feats: bool = False,
     ) -> Tensor | tuple[Tensor, list[Tensor]]:
-        expected = (
-            self.network_cfg.get("img_channels", 3),
-            self.network_cfg["img_resolution"],
-            self.network_cfg["img_resolution"],
-        )
-        if x.ndim != 4 or tuple(x.shape[1:]) != expected:
-            raise ValueError(f"x 必须为 [B,{expected[0]},{expected[1]},{expected[2]}]，实际为 {tuple(x.shape)}")
+        _validate_image_input(x, self.network_cfg)
 
         encoded = self._encode(x, return_feats=return_feats)
         if return_feats:
@@ -172,16 +180,9 @@ class InstanceNormResidualDiscriminator(nn.Module):
 
         if img_resolution < 16 or img_resolution & (img_resolution - 1):
             raise ValueError(f"img_resolution 必须是 >=16 的 2 的整数次幂，实际为 {img_resolution}")
-        if img_resolution < self.MIN_RESOLUTION or img_resolution % self.MIN_RESOLUTION:
-            raise ValueError(f"img_resolution={img_resolution} 必须能整除固定最小分辨率 {self.MIN_RESOLUTION}")
-        ratio = img_resolution // self.MIN_RESOLUTION
-        if ratio & (ratio - 1):
-            raise ValueError(f"img_resolution/{self.MIN_RESOLUTION} 必须为 2 的整数次幂")
-        num_down = int(math.log2(ratio))
-        if num_down <= 0:
-            raise ValueError(f"img_resolution 必须大于固定最小分辨率 {self.MIN_RESOLUTION}")
         if base_ch <= 0 or max_ch < base_ch:
             raise ValueError(f"无效通道配置：base_ch={base_ch}, max_ch={max_ch}")
+        num_down = int(math.log2(img_resolution // self.MIN_RESOLUTION))
 
         self.network_cfg = {
             "img_resolution": img_resolution,
@@ -190,7 +191,7 @@ class InstanceNormResidualDiscriminator(nn.Module):
             "max_ch": max_ch,
         }
         self.from_rgb = nn.Conv2d(img_channels, base_ch, kernel_size=3, padding=1)
-        channels = [min(max_ch, base_ch * (2**level)) for level in range(num_down + 1)]
+        channels = _channel_schedule(base_ch, max_ch, num_down)
         self.down_blocks = nn.ModuleList([InstanceNormResidualDownBlock(channels[index], channels[index + 1]) for index in range(num_down)])
 
         final_ch = channels[-1]
@@ -209,13 +210,7 @@ class InstanceNormResidualDiscriminator(nn.Module):
         return_feats: bool = False,
     ) -> Tensor | tuple[Tensor, list[Tensor]]:
         del split_minibatch_std
-        expected = (
-            self.network_cfg.get("img_channels", 3),
-            self.network_cfg["img_resolution"],
-            self.network_cfg["img_resolution"],
-        )
-        if x.ndim != 4 or tuple(x.shape[1:]) != expected:
-            raise ValueError(f"x 必须为 [B,{expected[0]},{expected[1]},{expected[2]}]，实际为 {tuple(x.shape)}")
+        _validate_image_input(x, self.network_cfg)
 
         x = self.from_rgb(x)
         feats = [] if return_feats else None

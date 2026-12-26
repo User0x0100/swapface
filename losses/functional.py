@@ -77,38 +77,6 @@ def charbonnier_loss(pred: Tensor, target: Tensor, reduction: Reduction = "mean"
     """
 
     loss = torch.sqrt((pred - target).pow(2).add_(EPS))
-
-    match reduction:
-        case "none":
-            return loss
-        case "mean":
-            return loss.mean()
-        case "sum":
-            return loss.sum()
-        case _:
-            raise ValueError(f"Invalid reduction: {reduction}")
-
-
-def orthogonal_loss(x: Tensor, y: Tensor, reduction: Reduction = "mean") -> Tensor:
-    """正交损失：惩罚两组特征向量之间的余弦相似度。
-
-    先对输入沿 ``dim=1`` 做 L2 归一化，再计算逐样本点积绝对值，
-    鼓励 ``x`` 与 ``y`` 在特征空间中相互正交（解耦）。
-
-    参数:
-        x (Tensor): 形状 ``(N, C)`` 的特征张量。
-        y (Tensor): 形状 ``(N, C)`` 的特征张量。
-        reduction (str): ``"none"`` / ``"mean"`` / ``"sum"``。默认 ``"mean"``。
-
-    返回:
-        Tensor: 标量或形状 ``(N,)`` 的逐样本损失。
-    """
-
-    x = F.normalize(x, dim=1)
-    y = F.normalize(y, dim=1)
-
-    loss = torch.abs(torch.sum(x * y, dim=1))
-
     return _reduce_loss(loss, reduction)
 
 
@@ -191,75 +159,6 @@ def make_blurred_l1_loss(weight: float, resolution: int, reduction: Reduction = 
             return weight * _reduce_loss(difference, reduction)
 
     return loss
-
-
-def make_mse_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """创建带权重的均方误差（MSE/L2）损失函数。
-
-    参数:
-        weight: 损失标量权重。
-        reduction: ``none``、``mean`` 或 ``sum``。
-
-    返回:
-        接受 ``(prediction, target)`` 并返回张量的损失函数。
-    """
-    return _make_weighted_loss(F.mse_loss, weight, reduction)
-
-
-def make_charbonnier_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """创建带权重的 Charbonnier 损失函数。
-
-    参数:
-        weight: 损失标量权重。
-        reduction: ``none``、``mean`` 或 ``sum``。
-
-    返回:
-        接受 ``(prediction, target)`` 并返回张量的损失函数。
-    """
-    return _make_weighted_loss(charbonnier_loss, weight, reduction)
-
-
-def make_bce_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """工厂函数：返回带权重的 BCE 损失（强制禁用 AMP）。
-
-    ``binary_cross_entropy`` 要求输入已经过 sigmoid，数值范围 ``[0, 1]``。
-    内部通过 ``autocast(enabled=False)`` 规避混合精度溢出。
-    """
-    f = _make_weighted_loss(F.binary_cross_entropy, weight, reduction)
-
-    def disable_amp(prediction: Tensor, target: Tensor) -> Tensor:
-        with autocast(device_type="cuda", enabled=False):
-            return f(prediction.float(), target.float())
-
-    return disable_amp
-
-
-def make_bce_with_logits_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """工厂函数：返回带权重的 BCE-with-logits 损失（强制禁用 AMP）。
-
-    接受未经 sigmoid 的 logits，内部数值更稳定。
-    同样通过 ``autocast(enabled=False)`` 禁用混合精度。
-    """
-    f = _make_weighted_loss(F.binary_cross_entropy_with_logits, weight, reduction)
-
-    def disable_amp(prediction: Tensor, target: Tensor) -> Tensor:
-        with autocast(device_type="cuda", enabled=False):
-            return f(prediction.float(), target.float())
-
-    return disable_amp
-
-
-def make_orthogonal_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """创建带权重的特征正交损失函数。
-
-    参数:
-        weight: 损失标量权重。
-        reduction: ``none``、``mean`` 或 ``sum``。
-
-    返回:
-        接受两组 ``(N, C)`` 特征并返回张量的损失函数。
-    """
-    return _make_weighted_loss(orthogonal_loss, weight, reduction)
 
 
 def r1_reg_loss(real_score: Tensor, real_image: Tensor, gamma: float = 10.0) -> Tensor:

@@ -1,6 +1,6 @@
-"""无需 DALI/GPU 的训练数据管线回归检查：uv run python -m swapface.test_dataloader"""
+"""无需 DALI/GPU 的训练数据管线回归检查：pytest -q tests/test_dataloader.py"""
 
-import builtins
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -196,36 +196,56 @@ def main() -> None:
             TrainingDataLoader(batch_size=1, device=torch.device("cuda"), img_resolution=32, src=[], dst=[])
     assert selected == ["native", "dali"]
 
-    # Trainer 的配置解析不再依赖导入 nvidia.dali；ROCm 环境可以在未安装 DALI 时导入训练入口。
-    assert "nvidia.dali.plugin.pytorch" not in sys.modules
+    # 在干净子进程中验证：ROCm/无 CUDA-only 依赖环境下可独立导入 swapface.train，
+    # 且导入期不触发 nvidia.dali/torchcodec 加载，也不修改随机种子或后端精度配置。
+    import_check = """
+import builtins, sys
+from unittest.mock import patch
+import torch
 
-    # ROCm 训练环境不安装 CUDA-only 依赖；训练入口必须仍可独立导入。
-    blocked_optional_imports = ("nvidia.dali", "torchcodec", "onnxruntime", "xformers", "tensorrt")
-    real_import = builtins.__import__
+blocked = ("nvidia.dali", "torchcodec", "onnxruntime", "xformers", "tensorrt")
+real_import = builtins.__import__
+def guard(name, *args, **kwargs):
+    if any(name == p or name.startswith(p + ".") for p in blocked):
+        raise ModuleNotFoundError(name)
+    return real_import(name, *args, **kwargs)
 
-    def import_without_cuda_optional(name, *args, **kwargs):
-        if any(name == prefix or name.startswith(prefix + ".") for prefix in blocked_optional_imports):
-            raise ModuleNotFoundError(name)
-        return real_import(name, *args, **kwargs)
+before = (
+    torch.backends.cuda.matmul.allow_tf32,
+    torch.backends.cudnn.allow_tf32,
+    torch.backends.cudnn.benchmark,
+    torch.backends.cudnn.deterministic,
+)
+with (
+    patch("builtins.__import__", side_effect=guard),
+    patch.object(torch, "compile", side_effect=AssertionError("训练库导入不应隐式编译")),
+    patch.object(torch, "manual_seed", side_effect=AssertionError("训练库导入不应修改随机种子")),
+    patch.object(torch, "set_float32_matmul_precision", side_effect=AssertionError("训练库导入不应修改矩阵乘精度")),
+):
+    from swapface import train
 
-    backend_before = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic)
-    with (
-        patch("builtins.__import__", side_effect=import_without_cuda_optional),
-        patch.object(torch, "compile", side_effect=AssertionError("训练库导入不应隐式编译")),
-        patch.object(torch, "manual_seed", side_effect=AssertionError("训练库导入不应修改随机种子")),
-        patch.object(torch, "set_float32_matmul_precision", side_effect=AssertionError("训练库导入不应修改矩阵乘精度")),
-    ):
-        from swapface import train
-    assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic) == backend_before
-
-    assert "nvidia.dali.plugin.pytorch" not in sys.modules
-    assert "torchcodec" not in sys.modules
+after = (
+    torch.backends.cuda.matmul.allow_tf32,
+    torch.backends.cudnn.allow_tf32,
+    torch.backends.cudnn.benchmark,
+    torch.backends.cudnn.deterministic,
+)
+assert after == before
+assert "nvidia.dali.plugin.pytorch" not in sys.modules
+assert "torchcodec" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", import_check], check=True)
+    from swapface import train
     train_source = Path(train.__file__).read_text(encoding="utf-8")
     assert "DALIGenericIterator" not in train_source
     assert "data_backend" not in train_source
     assert "dataloader_native" not in train_source
     assert "dataloader_dali" not in train_source
     print("PASS: unified dataloader facade, affine semantics, sampling weights and lazy DALI import")
+
+
+def test_dataloader() -> None:
+    main()
 
 
 if __name__ == "__main__":

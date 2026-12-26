@@ -49,12 +49,13 @@ manifest 包含 `generator_id`、`encoder_id`、`pair_id`、`generator_type`、`
 ## 回归测试
 
 ```bash
-uv run --no-sync python -m swapface.test_split_identity
-uv run --no-sync python -m swapface.test_inswapper_architecture
-uv run --no-sync python -m swapface.test_inference
-uv run --no-sync pytest -q tests/test_stylegan2_mask.py
+uv run --no-sync pytest -q \
+  tests/test_split_identity.py \
+  tests/test_inswapper_architecture.py \
+  tests/test_inference.py \
+  tests/test_stylegan2_mask.py
 # 可选：在安装 TensorRT 的环境中额外构建小模型 Engine
-SWAPFACE_TEST_TRT_ENGINE=1 uv run --no-sync python -m swapface.test_split_identity
+SWAPFACE_TEST_TRT_ENGINE=1 uv run --no-sync pytest -q tests/test_split_identity.py
 ```
 
 以上测试覆盖模型条件映射数值一致性、ONNX 导出、ONNX Runtime 推理与 Mask 分支。正式部署的 TensorRT Engine 性能、精度和 Rust/WSS 集成仍需针对生产尺寸验证。

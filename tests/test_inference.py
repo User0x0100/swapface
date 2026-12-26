@@ -1,4 +1,4 @@
-"""无需下载权重的回归检查：.venv/bin/python -m swapface.test_inference"""
+"""无需下载权重的回归检查：pytest -q tests/test_inference.py"""
 
 import random
 import tempfile
@@ -285,6 +285,10 @@ def main() -> None:
             else:
                 raise AssertionError("Invalid checkpoint was accepted")
     print("PASS: EMA loading, provider selection, single-sample identity preprocessing, ONNX structure checks and invalid checkpoint rejection")
+
+
+def test_inference() -> None:
+    main()
 
 
 if __name__ == "__main__":

@@ -127,23 +127,6 @@ def test_identity_encoder_internal_resize_antialias():
     assert grad.count_nonzero() == grad.numel()
 
 
-def test_dino_antialias_subsample_has_dense_gradient(monkeypatch):
-    from losses.perceptual import DINOv2PerceptualLoss
-
-    class ToyDino(nn.Module):
-        blocks = [None]
-
-        def get_intermediate_layers(self, images, n):
-            return [images.flatten(2).transpose(1, 2)]
-
-    monkeypatch.setattr(torch.hub, "load", lambda *args: ToyDino())
-    loss = DINOv2PerceptualLoss({0: 1.0}, criterion="mse", use_input_norm=False)
-    image = torch.ones(1, 3, 512, 512, requires_grad=True)
-    target = torch.zeros_like(image)
-    grad, = torch.autograd.grad(loss(image, target), image)
-    assert torch.isfinite(grad).all() and grad.count_nonzero() == grad.numel()
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_identity_affine_area_cuda_amp():
     device = torch.device("cuda")

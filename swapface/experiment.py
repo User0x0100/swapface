@@ -178,7 +178,7 @@ def create_run(
             paths.resolved_config,
             {"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": resolved_config},
         )
-        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        now = _now_iso()
         atomic_write_json(
             paths.metadata,
             {
@@ -221,7 +221,7 @@ def load_resolved_config(paths: RunPaths) -> dict[str, Any]:
 def update_metadata(paths: RunPaths, **changes: Any) -> None:
     metadata = load_metadata(paths)
     metadata.update(changes)
-    metadata["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    metadata["updated_at"] = _now_iso()
     atomic_write_json(paths.metadata, metadata)
 
 
@@ -274,8 +274,15 @@ def _checkpoint_from_latest(paths: RunPaths) -> Path:
     return checkpoint
 
 
+_CHECKPOINT_NAME_RE = re.compile(r"step_(\d+)\.pth")
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def checkpoint_step_from_name(name: str) -> int:
-    match = re.fullmatch(r"step_(\d+)\.pth", name)
+    match = _CHECKPOINT_NAME_RE.fullmatch(name)
     if match is None:
         raise ValueError(f"无效的 checkpoint 文件名：{name}")
     return int(match.group(1))
@@ -298,9 +305,10 @@ def _newest_checkpoint(paths: RunPaths) -> Path | None:
     # 避免 glob 吞掉目录扫描错误，不能在存储不可读时误判为旧 step。
     candidates = {}
     for candidate in paths.checkpoints.iterdir():
-        if not re.fullmatch(r"step_\d+\.pth", candidate.name) or not candidate.is_file():
+        match = _CHECKPOINT_NAME_RE.fullmatch(candidate.name)
+        if match is None or not candidate.is_file():
             continue
-        step = checkpoint_step_from_name(candidate.name)
+        step = int(match.group(1))
         if step in candidates:
             raise ValueError(f"多个正式 checkpoint 使用同一步：{step}")
         candidates[step] = candidate

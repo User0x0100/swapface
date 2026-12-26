@@ -115,3 +115,7 @@ preview = true
 
 [tool.ruff.format]
 skip-magic-trailing-comma = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

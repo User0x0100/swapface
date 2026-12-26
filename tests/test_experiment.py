@@ -1,6 +1,6 @@
 """Single-stage configuration, run, checkpoint, optimizer, and numeric regression tests.
 
-Run: python -m swapface.test_experiment
+Run: pytest -q tests/test_experiment.py
 """
 
 import copy

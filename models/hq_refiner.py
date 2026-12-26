@@ -5,6 +5,15 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
+def _conv_block(in_ch: int, mid_ch: int, out_ch: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(in_ch, mid_ch, kernel_size=3, stride=1, padding=1),
+        nn.SiLU(),
+        nn.Conv2d(mid_ch, out_ch, kernel_size=3, stride=1, padding=1),
+        nn.SiLU(),
+    )
+
+
 class HQRefiner(nn.Module):
     """独立双图 HQ 模块：换脸结果与原始目标面部，不包含 Generator 或身份条件。"""
 
@@ -48,38 +57,18 @@ class HQRefiner(nn.Module):
         encoder: list[nn.Module] = []
         in_ch = img_channels * 2
         for out_ch in self.feature_channels[:-1]:
-            encoder.append(
-                nn.Sequential(
-                    nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=1, padding=1),
-                    nn.SiLU(),
-                    nn.Conv2d(out_ch, out_ch, kernel_size=3, stride=1, padding=1),
-                    nn.SiLU(),
-                )
-            )
+            encoder.append(_conv_block(in_ch, out_ch, out_ch))
             in_ch = out_ch
         self.encoder = nn.ModuleList(encoder)
 
-        self.bottleneck = nn.Sequential(
-            nn.Conv2d(self.feature_channels[-2], self.feature_channels[-1], kernel_size=3, stride=1, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(self.feature_channels[-1], self.feature_channels[-1], kernel_size=3, stride=1, padding=1),
-            nn.SiLU(),
-        )
+        self.bottleneck = _conv_block(self.feature_channels[-2], self.feature_channels[-1], self.feature_channels[-1])
 
         self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
         decoder: list[nn.Module] = []
         decoder_ch = self.feature_channels[-1]
         for skip_ch in reversed(self.feature_channels[:-1]):
             concat_ch = skip_ch + decoder_ch
-            mid_ch = concat_ch // 2
-            decoder.append(
-                nn.Sequential(
-                    nn.Conv2d(concat_ch, mid_ch, kernel_size=3, stride=1, padding=1),
-                    nn.SiLU(),
-                    nn.Conv2d(mid_ch, skip_ch, kernel_size=3, stride=1, padding=1),
-                    nn.SiLU(),
-                )
-            )
+            decoder.append(_conv_block(concat_ch, concat_ch // 2, skip_ch))
             decoder_ch = skip_ch
         self.decoder = nn.ModuleList(decoder)
         self.to_rgb = nn.Conv2d(decoder_ch, img_channels, kernel_size=1, bias=True)

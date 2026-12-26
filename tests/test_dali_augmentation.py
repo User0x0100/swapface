@@ -1,4 +1,4 @@
-"""NVIDIA DALI 增强独立跳过路径的端到端回归：python -m swapface.test_dali_augmentation。"""
+"""NVIDIA DALI 增强独立跳过路径的端到端回归：pytest -q tests/test_dali_augmentation.py。"""
 
 import gc
 import tempfile
@@ -11,9 +11,9 @@ from PIL import Image
 
 from misc.face_alignment import invert_grid_theta
 
-from .config import DEFAULT_DATA_CONFIG
-from .dataloader import TrainingDataLoader
-from .dataloader_common import ImageDecoderBackend
+from swapface.config import DEFAULT_DATA_CONFIG
+from swapface.dataloader import TrainingDataLoader
+from swapface.dataloader_common import ImageDecoderBackend
 
 
 def main() -> None:
@@ -96,6 +96,10 @@ def main() -> None:
         assert not torch.equal(aligned, original.expand(2, -1, -1, -1))
 
     print("PASS: NVIDIA DALI color/flip/geometry fast paths, identity theta and fixed ArcFace alignment")
+
+
+def test_dali_augmentation() -> None:
+    main()
 
 
 if __name__ == "__main__":
