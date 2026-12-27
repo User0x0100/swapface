@@ -4,14 +4,15 @@
 不在每步训练中执行 OpenCV、文件 I/O 或新的人脸检测。
 """
 
+import math
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
 from torch import Tensor
+from torchvision.transforms.v2.functional import pil_to_tensor
 
 
 def gate_identity_gradient(images: Tensor, mask: Tensor | None) -> Tensor:
@@ -48,9 +49,8 @@ class OcclusionAugmentor:
         if mask_model is None:
             from misc.models.face_mask import FaceMasker
 
-            # 当前 OCC checkpoint 在 eval() 会输出全零，按已有 swapper 的 train 模式运行。
-            # 全程 no_grad + 冻结参数；BatchNorm 的 batch 统计依旧参与推理。
-            mask_model = FaceMasker(mode="occlusion").to(device).train().requires_grad_(False)
+            # FaceMasker(mode="occlusion") 内部已冻结参数并锁定所需的 BN 运行模式。
+            mask_model = FaceMasker(mode="occlusion").to(device)
         self.mask_model = mask_model
         self.assets: Tensor | None = None
         if assets_dir:
@@ -68,13 +68,14 @@ class OcclusionAugmentor:
                     if bounds is None:
                         raise ValueError(f"遮挡素材完全透明：{path}")
                     rgba = rgba.crop(bounds)
-                    # thumbnail() 只会缩小，不会放大小素材；会令实际覆盖率远小于配置值。
-                    # 将素材最长边统一映射到 asset_size，使 size_range_pct 有一致的几何含义。
-                    factor = asset_size / max(rgba.size)
-                    rgba = rgba.resize((max(1, round(rgba.width * factor)), max(1, round(rgba.height * factor))), Image.Resampling.LANCZOS)
+                    # 将素材最长边统一映射到 asset_size 并居中填充，使 size_range_pct 有一致的几何含义。
+                    scale = asset_size / max(rgba.size)
+                    width = max(1, round(rgba.width * scale))
+                    height = max(1, round(rgba.height * scale))
+                    resized = rgba.resize((width, height), Image.Resampling.LANCZOS)
                     square = Image.new("RGBA", (asset_size, asset_size))
-                    square.paste(rgba, ((asset_size - rgba.width) // 2, (asset_size - rgba.height) // 2))
-                    images.append(torch.from_numpy(np.asarray(square, dtype=np.uint8).copy()).permute(2, 0, 1))
+                    square.paste(resized, ((asset_size - width) // 2, (asset_size - height) // 2))
+                    images.append(pil_to_tensor(square))
             # 缓存预乘 Alpha 的 RGB：几何重采样时一起插值，避免透明区 RGB=0
             # 造成半透明轮廓颜色二次衰减（黑边/暗边）。Alpha 通道本身不变。
             self.assets = torch.stack(images).to(device=device, dtype=torch.float16 if device.type == "cuda" else torch.float32).div_(255)
@@ -122,7 +123,7 @@ class OcclusionAugmentor:
             x, y = grid[..., 0:1], grid[..., 1:2]
             radius = (x.square() + y.square()).clamp_min(1e-8).sqrt()
             direction = torch.atan2(y, x)
-            phase = torch.rand((count, 1, 1, 1), device=dst.device) * 6.2831853
+            phase = torch.rand((count, 1, 1, 1), device=dst.device) * math.tau
             boundary = 0.80 + 0.12 * torch.sin(direction * 5 + phase) + 0.07 * torch.sin(direction * 3 - phase)
             alpha = ((boundary - radius) * 35).clamp(0, 1).permute(0, 3, 1, 2).to(dst.dtype)
             color = torch.rand((count, 3, 1, 1), device=dst.device, dtype=dst.dtype).mul(1.5).sub(0.75)

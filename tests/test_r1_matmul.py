@@ -8,6 +8,14 @@ from models.discriminator import build_discriminator
 from swapface.r1_matmul import make_r1_matmul_discriminator
 
 
+def test_r1_rejects_negative_gamma_and_allows_zero() -> None:
+    real = torch.ones(2, 1, 2, 2, requires_grad=True)
+    score = real.square()
+    with pytest.raises(ValueError, match="gamma must be non-negative"):
+        r1_reg_loss(score, real, gamma=-1.0)
+    assert r1_reg_loss(score, real, gamma=0.0).count_nonzero() == 0
+
+
 def test_r1_matmul_shares_live_parameters_and_matches_loss_gradients() -> None:
     torch.manual_seed(11)
     model = build_discriminator({

@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from torch import nn
@@ -12,7 +12,7 @@ from .network import (
 from .unet import UNetDiscriminatorSN
 
 
-class DiscriminatorType(Enum):
+class DiscriminatorType(StrEnum):
     FIR_MINIBATCH_STD = "fir_minibatch_std"
     INSTANCE_NORM_RESIDUAL = "instance_norm_residual"
     UNET = "unet"
@@ -20,9 +20,13 @@ class DiscriminatorType(Enum):
 
 def build_discriminator(config: Mapping[str, Any]) -> nn.Module:
     cfg = {"img_channels": 3, **config}
-    discriminator_type = DiscriminatorType[str(cfg.pop("type"))]
+    raw_type = str(cfg.pop("type"))
+    try:
+        discriminator_type = DiscriminatorType[raw_type]
+    except KeyError:
+        discriminator_type = DiscriminatorType(raw_type.lower())
     if discriminator_type is DiscriminatorType.FIR_MINIBATCH_STD:
-        model = FIRMinibatchStdDiscriminator(**cfg)
+        model: nn.Module = FIRMinibatchStdDiscriminator(**cfg)
     elif discriminator_type is DiscriminatorType.INSTANCE_NORM_RESIDUAL:
         model = InstanceNormResidualDiscriminator(**cfg)
     elif discriminator_type is DiscriminatorType.UNET:

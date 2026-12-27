@@ -10,7 +10,7 @@ from PIL import Image
 from swapface.config import DEFAULT_OCCLUSION_CONFIG
 from swapface.occlusion import OcclusionAugmentor, gate_identity_gradient
 
-GEOMETRY = {key: value for key, value in DEFAULT_OCCLUSION_CONFIG.items() if key.endswith("_pct") or key.endswith("_deg")}
+GEOMETRY = {key: value for key, value in DEFAULT_OCCLUSION_CONFIG.items() if key.endswith(("_pct", "_deg"))}
 
 
 def main() -> None:
@@ -180,6 +180,16 @@ def main() -> None:
         else:
             raise AssertionError(f"无效范围意外通过: {field}={value}")
     print("PASS: identity gradients, RGBA/procedural overlays, percent geometry/degree rotation, config validation")
+
+
+def test_thin_occluders_keep_one_pixel_short_side(tmp_path: Path) -> None:
+    Image.new("RGBA", (500, 1), "white").save(tmp_path / "horizontal.png")
+    Image.new("RGBA", (1, 500), "white").save(tmp_path / "vertical.png")
+    aug = OcclusionAugmentor(1.0, str(tmp_path), torch.device("cpu"), torch.nn.Identity(), **GEOMETRY)
+    assert aug.assets is not None
+    horizontal, vertical = aug.assets[:, 3]
+    assert horizontal.sum(dim=1).max() == horizontal.count_nonzero() == 192
+    assert vertical.sum(dim=0).max() == vertical.count_nonzero() == 192
 
 
 def test_occlusion() -> None:

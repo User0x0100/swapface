@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+import atexit
 import io
 import json
 import os
@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from multiprocessing import Pool
 from pathlib import Path
@@ -20,6 +20,12 @@ from typing import BinaryIO
 
 import numpy as np
 from PIL import Image, ImageOps
+
+if not __package__:
+    # 直接执行脚本时也能导入项目内的 tools 和 misc。
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools._common import exclusive_file_lock
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 MANIFEST_NAME = ".postprocess.json"
@@ -47,10 +53,44 @@ FAIRFACE_RACE_GROUPS = {
 FAIRFACE_GROUPS = tuple(sorted(set(FAIRFACE_RACE_GROUPS.values())))
 FAIRFACE_SHARD_PATTERN = re.compile(r"^(?P<split>.+?)-(?P<shard>\d+)-of-(?P<count>\d+)-")
 
-_WORKER_ARCHIVE: str | None = None
-_WORKER_ZIP: zipfile.ZipFile | None = None
-_WORKER_TAR_PATH: str | None = None
-_WORKER_TAR: BinaryIO | None = None
+class _WorkerArchiveCache:
+    """进程内只读压缩包句柄缓存，通过 ExitStack 管理生命周期并在退出时自动关闭。"""
+
+    def __init__(self) -> None:
+        self._stack = ExitStack()
+        self._zip_path: str | None = None
+        self._zip: zipfile.ZipFile | None = None
+        self._tar_path: str | None = None
+        self._tar: BinaryIO | None = None
+        atexit.register(self.close)
+
+    def open_zip(self, archive: str) -> zipfile.ZipFile:
+        if self._zip_path != archive or self._zip is None:
+            self.close()
+            self._zip = self._stack.enter_context(zipfile.ZipFile(archive))
+            self._zip_path = archive
+        return self._zip
+
+    def read_tar_range(self, archive: str, member: str, offset: int, length: int) -> io.BytesIO:
+        if self._tar_path != archive or self._tar is None:
+            self.close()
+            self._tar = self._stack.enter_context(Path(archive).open("rb"))  # noqa: SIM115 - managed by ExitStack & atexit
+            self._tar_path = archive
+        self._tar.seek(offset)
+        data = self._tar.read(length)
+        if len(data) != length:
+            raise RuntimeError(f"truncated TAR member: {archive}::{member}")
+        return io.BytesIO(data)
+
+    def close(self) -> None:
+        self._stack.close()
+        self._zip = None
+        self._zip_path = None
+        self._tar = None
+        self._tar_path = None
+
+
+_ARCHIVE_CACHE = _WorkerArchiveCache()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,39 +115,52 @@ class FairFaceItem:
     image_bytes: bytes
 
 
-def parse_args() -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Postprocess project datasets. ZIP mode produces flat RGB PNGs; VGGFace2-HQ preserves identity directories; FairFace produces race-grouped ArcFace-112 source faces."
+        description="Postprocess project datasets: zip (flat RGB PNG), vggface2hq (identity dirs), or fairface (ArcFace-112)."
     )
-    parser.add_argument("archives", nargs="+", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--format", choices=("zip", "vggface2hq", "fairface"), default="zip")
-    parser.add_argument("--size", type=int)
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=min(32, os.cpu_count() or 8),
-    )
-    parser.add_argument("--batch-size", type=int, default=128, help="FairFace RetinaFace inference batch size.")
-    parser.add_argument("--device", default="cuda", help="FairFace alignment device. Default: cuda.")
-    parser.add_argument("--confidence", type=float, default=0.9, help="FairFace RetinaFace confidence threshold.")
-    parser.add_argument("--mobilenet", action="store_true", help="Use MobileNet RetinaFace instead of the default ResNet-50.")
-    return parser.parse_args()
+    sub = parser.add_subparsers(dest="format", required=True)
+    default_workers = min(32, os.cpu_count() or 8)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("archives", nargs="+", type=Path)
+        p.add_argument("--output", type=Path, required=True)
+        p.add_argument("--workers", type=int, default=default_workers)
+
+    p_zip = sub.add_parser("zip", help="Convert ZIP image archives into flat square RGB PNGs.")
+    add_common(p_zip)
+    p_zip.add_argument("--size", type=int, default=256)
+
+    p_vgg = sub.add_parser("vggface2hq", help="Convert VGGFace2-HQ TAR shards preserving identity directories.")
+    add_common(p_vgg)
+    p_vgg.add_argument("--size", type=int, default=256)
+
+    p_ff = sub.add_parser("fairface", help="Align FairFace Parquet shards into race-grouped ArcFace-112 PNGs.")
+    add_common(p_ff)
+    p_ff.add_argument("--size", type=int, default=FAIRFACE_SIZE)
+    p_ff.add_argument("--batch-size", type=int, default=128, help="FairFace RetinaFace inference batch size.")
+    p_ff.add_argument("--device", default="cuda", help="FairFace alignment device. Default: cuda.")
+    p_ff.add_argument("--confidence", type=float, default=0.9, help="FairFace RetinaFace confidence threshold.")
+    p_ff.add_argument("--mobilenet", action="store_true", help="Use MobileNet RetinaFace instead of the default ResNet-50.")
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
 
 
 def validate_args(args: argparse.Namespace) -> None:
-    if args.size is None:
-        args.size = FAIRFACE_SIZE if args.format == "fairface" else 256
     if args.size <= 0:
         raise ValueError("--size must be > 0")
     if args.workers <= 0:
         raise ValueError("--workers must be > 0")
-    if args.batch_size <= 0:
-        raise ValueError("--batch-size must be > 0")
-    if not 0.0 < args.confidence <= 1.0:
-        raise ValueError("--confidence must be in (0, 1]")
-    if args.format == "fairface" and args.size != FAIRFACE_SIZE:
-        raise ValueError(f"FairFace output is fixed to ArcFace {FAIRFACE_SIZE}x{FAIRFACE_SIZE}; omit --size or set --size {FAIRFACE_SIZE}")
+    if args.format == "fairface":
+        if args.batch_size <= 0:
+            raise ValueError("--batch-size must be > 0")
+        if not 0.0 < args.confidence <= 1.0:
+            raise ValueError("--confidence must be in (0, 1]")
+        if args.size != FAIRFACE_SIZE:
+            raise ValueError(f"FairFace output is fixed to ArcFace {FAIRFACE_SIZE}x{FAIRFACE_SIZE}; omit --size or set --size {FAIRFACE_SIZE}")
     for archive in args.archives:
         if not archive.is_file():
             raise FileNotFoundError(archive)
@@ -240,18 +293,9 @@ def write_json_atomic(path: Path, value: object) -> None:
 @contextmanager
 def output_lock(output: Path):
     resolved = output.resolve()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
     lock_path = resolved.parent / f".{resolved.name}.postprocess.lock"
-
-    with lock_path.open("a+") as lock_file:
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise RuntimeError(f"output directory is already being processed: {resolved}") from error
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with exclusive_file_lock(lock_path, f"output directory is already being processed: {resolved}"):
+        yield
 
 
 def _prepare_manifest_dir(output: Path, expected: dict[str, object], *, recursive_parts: bool) -> None:
@@ -300,32 +344,14 @@ def prepare_fairface_output(args: argparse.Namespace, archives: list[ArchiveIden
 
 
 def worker_zip(archive: str) -> zipfile.ZipFile:
-    global _WORKER_ARCHIVE, _WORKER_ZIP
-    if _WORKER_ARCHIVE != archive or _WORKER_ZIP is None:
-        if _WORKER_ZIP is not None:
-            _WORKER_ZIP.close()
-        _WORKER_ZIP = zipfile.ZipFile(archive)
-        _WORKER_ARCHIVE = archive
-    return _WORKER_ZIP
+    return _ARCHIVE_CACHE.open_zip(archive)
 
 
 def worker_image(archive: str, member: str, byte_range: tuple[int, int] | None) -> BinaryIO:
     if byte_range is None:
-        return worker_zip(archive).open(member)
-
-    global _WORKER_TAR_PATH, _WORKER_TAR
-    if _WORKER_TAR_PATH != archive or _WORKER_TAR is None:
-        if _WORKER_TAR is not None:
-            _WORKER_TAR.close()
-        _WORKER_TAR = open(archive, "rb")  # noqa: SIM115 - cached for the lifetime of the worker
-        _WORKER_TAR_PATH = archive
-
+        return _ARCHIVE_CACHE.open_zip(archive).open(member)
     offset, length = byte_range
-    _WORKER_TAR.seek(offset)
-    data = _WORKER_TAR.read(length)
-    if len(data) != length:
-        raise RuntimeError(f"truncated TAR member: {archive}::{member}")
-    return io.BytesIO(data)
+    return _ARCHIVE_CACHE.read_tar_range(archive, member, offset, length)
 
 
 def _save_png_atomic(image: Image.Image, target: Path) -> None:
@@ -494,15 +520,9 @@ def load_failed_keys(path: Path) -> set[str]:
 def run_fairface(args: argparse.Namespace) -> None:
     import torch
 
-    import torch.nn.functional as F
-
-    project_root = str(Path(__file__).resolve().parents[1])
-    if project_root not in sys.path:
-        sys.path.insert(0, project_root)
-
-    from misc.face_alignment import make_alignment_grid_theta
+    from misc.face_alignment import align_faces
     from misc.models.id_encoder import get_alignment_template
-    from misc.models.retinaface import RetinaFace
+    from misc.models.retinaface import RetinaFace, extract_landmarks
 
     archives = [archive_identity(path) for path in args.archives]
     device = torch.device(args.device)
@@ -552,31 +572,24 @@ def run_fairface(args: argparse.Namespace) -> None:
                     )
 
                     selected_indices: list[int] = []
-                    selected_landmarks = []
+                    best_indices = []
                     offset = 0
                     for index, count in enumerate(lengths):
-                        per_image = detections[offset : offset + count]
-                        offset += count
                         if count == 0:
                             key = pending[index].key
                             failed_keys.add(key)
                             failure_log.write(f"{key}\tno_face\n")
                             failed += 1
                             continue
-                        best = per_image[per_image[:, 0].argmax()]
+                        scores = detections[offset : offset + count, 0]
+                        best_indices.append(scores.argmax() + offset)
+                        offset += count
                         selected_indices.append(index)
-                        selected_landmarks.append(best[-10:].reshape(5, 2))
 
                     if selected_indices:
-                        landmarks = torch.stack(selected_landmarks)
+                        landmarks = extract_landmarks(detections.index_select(0, torch.stack(best_indices)))
                         selected = batch[selected_indices]
-                        theta = make_alignment_grid_theta(landmarks, template, selected.shape[-2:], FAIRFACE_SIZE)
-                        grid = F.affine_grid(
-                            theta,
-                            (selected.shape[0], selected.shape[1], FAIRFACE_SIZE, FAIRFACE_SIZE),
-                            align_corners=False,
-                        )
-                        aligned = F.grid_sample(selected, grid, mode="bilinear", align_corners=False)
+                        aligned, _ = align_faces(selected, landmarks, [1] * len(selected_indices), template, FAIRFACE_SIZE)
                         aligned = aligned.clamp_(0.0, 255.0).round_().to(dtype=torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
                     else:
                         aligned = np.empty((0, FAIRFACE_SIZE, FAIRFACE_SIZE, 3), dtype=np.uint8)

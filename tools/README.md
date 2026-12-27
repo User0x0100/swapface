@@ -1,9 +1,12 @@
 # 数据集下载与后处理工具
 
-本目录包含当前训练数据准备使用的两个脚本：
+本目录包含训练数据准备、模型分析与权重转换相关脚本：
 
 - `download_datasets.py`：从 Hugging Face 固定 revision 直接下载数据文件；使用并行 HTTP Range、持久分块和断点续传，默认针对大文件使用 24 路并发。
 - `postprocess_dataset.py`：将 ZIP 图片数据转换为统一 PNG、将 VGGFace2-HQ TAR 转换为按身份组织的 PNG，或将 FairFace 转换为按粗粒度人种分类的 ArcFace 112 source identity 数据。
+- `prepare_occluders.py`：将独立的 NatOcc RGB 图像与 PNG 掩码离线合成为透明背景 RGBA 遮挡素材。
+- `profile_model.py`：统计 Generator / Discriminator 的参数量与推理计算量（MACs/FLOPs）。
+- `convert_plsc_face_vit.py`：将官方 PLSC WebFace42M FaceViT-B 权重转换为 `IDEncoder` 使用的 PyTorch `state_dict`。
 
 建议从项目根目录执行本文中的命令。
 
@@ -28,7 +31,7 @@ FairFace 后处理依赖 `pyarrow`，已经包含在项目基础依赖中。下�
 ### 查看支持的数据集
 
 ```bash
-uv run --no-sync python tools/download_datasets.py --list
+uv run --no-sync python -m tools.download_datasets --list
 ```
 
 当前支持：
@@ -44,7 +47,7 @@ uv run --no-sync python tools/download_datasets.py --list
 ### 下载 FFHQ
 
 ```bash
-uv run --no-sync python tools/download_datasets.py ffhq
+uv run --no-sync python -m tools.download_datasets ffhq
 ```
 
 默认输出：
@@ -58,7 +61,7 @@ datasets/downloads/ffhq/
 ### 下载 LPFF
 
 ```bash
-uv run --no-sync python tools/download_datasets.py lpff
+uv run --no-sync python -m tools.download_datasets lpff
 ```
 
 默认输出：
@@ -71,7 +74,7 @@ datasets/downloads/lpff/
 ### 下载 FairFace
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface
+uv run --no-sync python -m tools.download_datasets fairface
 ```
 
 项目使用 `HuggingFaceM4/FairFace` 的 `0.25` 配置。官方 train 与 validation 都会下载，并统一作为 source identity pool 使用，本地不再保留训练集/验证集语义：
@@ -88,7 +91,7 @@ datasets/downloads/fairface/
 ### 下载 VGGFace2-HQ
 
 ```bash
-uv run --no-sync python tools/download_datasets.py vggface2hq
+uv run --no-sync python -m tools.download_datasets vggface2hq
 ```
 
 使用 [RichardErkhov/VGGFace2-HQ](https://huggingface.co/datasets/RichardErkhov/VGGFace2-HQ) 的五个独立未压缩 TAR 分卷（约 96.6 GB），固定 revision 和 SHA-256；不重复下载原始分卷 ZIP。
@@ -98,7 +101,7 @@ uv run --no-sync python tools/download_datasets.py vggface2hq
 ### 指定下载目录
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface \
+uv run --no-sync python -m tools.download_datasets fairface \
   --root /workspace/datasets/downloads
 ```
 
@@ -109,14 +112,14 @@ uv run --no-sync python tools/download_datasets.py fairface \
 官方源：
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface \
+uv run --no-sync python -m tools.download_datasets fairface \
   --source direct
 ```
 
 镜像源：
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface \
+uv run --no-sync python -m tools.download_datasets fairface \
   --source mirror
 ```
 
@@ -125,7 +128,7 @@ uv run --no-sync python tools/download_datasets.py fairface \
 ### 强制重新下载
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface --force
+uv run --no-sync python -m tools.download_datasets fairface --force
 ```
 
 `--force` 会删除对应最终文件和该文件已有的 `.parts` 断点状态，然后从头下载。
@@ -133,14 +136,14 @@ uv run --no-sync python tools/download_datasets.py fairface --force
 ### 只查看将要下载的文件
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface --list
+uv run --no-sync python -m tools.download_datasets fairface --list
 ```
 
 会打印 artifact 名、仓库、固定 revision、远端文件、本地路径、固定大小和 SHA-256，不执行下载。
 
 ## 2. ZIP 图片数据后处理
 
-默认 `--format` 为 `zip`。
+使用 `zip` 子命令：
 
 该模式会：
 
@@ -156,7 +159,7 @@ uv run --no-sync python tools/download_datasets.py fairface --list
 ### FFHQ 示例
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset zip \
   datasets/downloads/ffhq/FFHQ-1024-1.zip \
   datasets/downloads/ffhq/FFHQ-1024-2.zip \
   --output datasets/ffhq-256
@@ -165,7 +168,7 @@ uv run --no-sync python tools/postprocess_dataset.py \
 指定输出分辨率：
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset zip \
   datasets/downloads/ffhq/FFHQ-1024-1.zip \
   datasets/downloads/ffhq/FFHQ-1024-2.zip \
   --output datasets/ffhq-512 \
@@ -175,7 +178,7 @@ uv run --no-sync python tools/postprocess_dataset.py \
 指定 CPU worker 数：
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset zip \
   datasets/downloads/ffhq/FFHQ-1024-1.zip \
   datasets/downloads/ffhq/FFHQ-1024-2.zip \
   --output datasets/ffhq-256 \
@@ -185,7 +188,7 @@ uv run --no-sync python tools/postprocess_dataset.py \
 ### LPFF 示例
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset zip \
   datasets/downloads/lpff/stylegan.zip \
   --output datasets/lpff-256
 ```
@@ -195,9 +198,8 @@ uv run --no-sync python tools/postprocess_dataset.py \
 ### VGGFace2-HQ 身份目录后处理
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset vggface2hq \
   datasets/downloads/vggface2hq/*.tar \
-  --format vggface2hq \
   --size 512 \
   --output datasets/vggface2-hq
 ```
@@ -211,11 +213,10 @@ FairFace 专门作为 `src` 身份池使用。
 完整流程：
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface
+uv run --no-sync python -m tools.download_datasets fairface
 
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset fairface \
   datasets/downloads/fairface/*.parquet \
-  --format fairface \
   --output datasets/fairface-arcface112
 ```
 
@@ -276,9 +277,8 @@ part-00002_010953.png
 显存不足时降低：
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset fairface \
   datasets/downloads/fairface/*.parquet \
-  --format fairface \
   --output datasets/fairface-arcface112 \
   --batch-size 32
 ```
@@ -343,14 +343,13 @@ PyTorch ROCm 环境同样使用 `cuda` / `cuda:0` 设备字符串。
 
 ## 4. 断点续处理
 
-两种后处理模式都支持断点续处理。
+三种后处理模式（`zip` / `vggface2hq` / `fairface`）都支持断点续处理。
 
 再次执行完全相同的命令即可：
 
 ```bash
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.postprocess_dataset fairface \
   datasets/downloads/fairface/*.parquet \
-  --format fairface \
   --output datasets/fairface-arcface112
 ```
 
@@ -449,15 +448,12 @@ dataset                 lpff / ffhq / fairface / vggface2hq / all
 --list                    只列出 artifact，不下载
 ```
 
-### `postprocess_dataset.py`
+### `postprocess_dataset`
 
-通用：
+子命令：`zip` / `vggface2hq` / `fairface`
 
 ```text
-archives ...            一个或多个输入 ZIP / TAR / Parquet
---output PATH           输出目录，必填
---format zip|vggface2hq|fairface   默认 zip
---workers N             CPU 并行数
+python -m tools.postprocess_dataset {zip|vggface2hq|fairface} archives ... --output PATH [--workers N]
 ```
 
 ZIP / VGGFace2-HQ 模式：
@@ -508,7 +504,7 @@ datasets/fairface-arcface112/.failed.txt
 
 其中记录 RetinaFace 没检测到人脸的样本。实际最终数量等于 97,698 减去失败样本数。
 
-## 4. PLSC WebFace42M FaceViT-B -> PyTorch
+## 8. PLSC WebFace42M FaceViT-B -> PyTorch
 
 `convert_plsc_face_vit.py` converts the official PLSC
 `FaceViT_base_patch9_112_WebFace42M_CosFace_pfc03_droppath005_mask005`

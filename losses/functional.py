@@ -1,16 +1,20 @@
 import math
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, autocast
-
-EPS = 1e-8
+from torch import Tensor, autocast, nn
 
 Reduction = Literal["none", "mean", "sum"]
 LossFn = Callable[[Tensor, Tensor], Tensor]
 CriterionFn = Callable[..., Tensor]
+_VALID_REDUCTIONS = frozenset({"none", "mean", "sum"})
+
+
+def validate_reduction(reduction: Reduction) -> None:
+    if reduction not in _VALID_REDUCTIONS:
+        raise ValueError(f"Invalid reduction: {reduction!r}")
 
 
 def _reduce_loss(loss: Tensor, reduction: Reduction) -> Tensor:
@@ -23,7 +27,7 @@ def _reduce_loss(loss: Tensor, reduction: Reduction) -> Tensor:
         case "sum":
             return loss.sum()
         case _:
-            raise ValueError(f"Invalid reduction: {reduction}")
+            raise ValueError(f"Invalid reduction: {reduction!r}")
 
 
 def _weighted_feature_loss(
@@ -36,64 +40,32 @@ def _weighted_feature_loss(
     """计算单层特征损失，并统一 ``reduction="none"`` 的逐样本语义。"""
     if reduction == "none":
         difference = criterion(prediction, target, reduction="none")
-        feature_dims = tuple(range(1, difference.ndim))
-        reduced = difference.mean(dim=feature_dims) if feature_dims else difference
+        reduced = difference.flatten(1).mean(dim=1) if difference.ndim > 1 else difference
     else:
         reduced = criterion(prediction, target, reduction=reduction)
     return reduced * weight
 
 
-def _make_weighted_loss(loss_fn: CriterionFn, weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """将任意损失函数包装为带权重的版本。
+def charbonnier_loss(pred: Tensor, target: Tensor, reduction: Reduction = "mean") -> Tensor:
+    """平滑 L1 损失，低精度输入升至 FP32，避免 1e-8 在 FP16 下溢。"""
+    if pred.dtype in (torch.float16, torch.bfloat16):
+        pred = pred.float()
+    if target.dtype in (torch.float16, torch.bfloat16):
+        target = target.float()
+    return _reduce_loss(torch.sqrt((pred - target).square() + 1e-8), reduction)
 
-    参数:
-        loss_fn: 签名为 ``(pred, target, reduction=...) -> Tensor`` 的损失函数。
-        weight (float): 标量权重，结果乘以该值。默认 ``1.0``。
-        reduction (str): 传递给 ``loss_fn`` 的 reduction 模式。默认 ``"mean"``。
 
-    返回:
-        LossFn: 签名为 ``(pred, target) -> Tensor`` 的包装函数。
-    """
+def make_l1_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
+    """创建带权重的 L1 损失函数。"""
+    validate_reduction(reduction)
 
     def wrapper(pred: Tensor, target: Tensor) -> Tensor:
-        return weight * loss_fn(pred, target, reduction=reduction)
+        return weight * F.l1_loss(pred, target, reduction=reduction)
 
     return wrapper
 
 
-def charbonnier_loss(pred: Tensor, target: Tensor, reduction: Reduction = "mean") -> Tensor:
-    """Charbonnier 损失（pseudo-Huber / L1 平滑近似）。
-
-    计算公式：``loss = sqrt((pred - target)^2 + eps)``，
-    相比 L1 在零点附近可微，相比 MSE 对离群值更鲁棒。
-
-    参数:
-        pred (Tensor):   预测张量，任意形状。
-        target (Tensor): 目标张量，与 ``pred`` 形状相同。
-        reduction (str): ``"none"`` / ``"mean"`` / ``"sum"``。默认 ``"mean"``。
-
-    返回:
-        Tensor: 标量（``mean``/``sum``）或与输入同形张量（``none``）。
-    """
-
-    loss = torch.sqrt((pred - target).pow(2).add_(EPS))
-    return _reduce_loss(loss, reduction)
-
-
-def make_l1_loss(weight: float = 1.0, reduction: Reduction = "mean") -> LossFn:
-    """创建带权重的 L1 损失函数。
-
-    参数:
-        weight: 损失标量权重。
-        reduction: ``none``、``mean`` 或 ``sum``。
-
-    返回:
-        接受 ``(prediction, target)`` 并返回张量的损失函数。
-    """
-    return _make_weighted_loss(F.l1_loss, weight, reduction)
-
-
-def _gaussian_blur_parameters(resolution: int, blur_divisor: int = 384) -> tuple[float, int]:
+def gaussian_blur_parameters(resolution: int, blur_divisor: int = 384) -> tuple[float, int]:
     """Gaussian blur 的 sigma = resolution / blur_divisor；分母越小越模糊。"""
     if resolution <= 0:
         raise ValueError(f"resolution must be > 0, got {resolution}")
@@ -106,6 +78,10 @@ def _gaussian_blur_parameters(resolution: int, blur_divisor: int = 384) -> tuple
     if radius >= resolution:
         raise ValueError(f"Gaussian blur radius {radius} must be < resolution {resolution} for reflect padding")
     return sigma, radius * 2 + 1
+
+
+# 向后兼容别名（供历史内部测试引用）。
+_gaussian_blur_parameters = gaussian_blur_parameters
 
 
 def _make_gaussian_kernel(sigma: float, kernel_size: int) -> Tensor:
@@ -130,62 +106,76 @@ def _gaussian_blur(image: Tensor, kernel: Tensor) -> Tensor:
     return F.conv2d(blurred, vertical, groups=channels)
 
 
-def make_blurred_l1_loss(weight: float, resolution: int, reduction: Reduction = "mean", *, blur_divisor: int = 384) -> LossFn:
-    """创建 Gaussian blur 后的 L1 重建损失。
+class BlurredL1Loss(nn.Module):
+    """Gaussian blur 后的 L1 重建损失（使用非持久化 buffer 管理一维可分离卷积核）。
 
     ``sigma = resolution / blur_divisor``，分母越小，模糊越强。
-    默认 384 保留现有 helper 的模糊强度；kernel 覆盖约 ``±3 sigma``。
-
-    对 prediction/target 使用同一个线性 Gaussian filter 后再相减，等价于
-    先相减再滤波。这里采用后一种写法，将卷积开销减半。
+    先相减再滤波与先滤波再相减线性等价，可将卷积开销减半。
     """
-    sigma, kernel_size = _gaussian_blur_parameters(resolution, blur_divisor)
-    kernel_cpu = _make_gaussian_kernel(sigma, kernel_size)
-    cached_kernel = kernel_cpu
 
-    def loss(prediction: Tensor, target: Tensor) -> Tensor:
-        nonlocal cached_kernel
+    def __init__(self, weight: float, resolution: int, reduction: Reduction = "mean", *, blur_divisor: int = 384) -> None:
+        super().__init__()
+        validate_reduction(reduction)
+        sigma, kernel_size = gaussian_blur_parameters(resolution, blur_divisor)
+        self.weight = weight
+        self.resolution = resolution
+        self.reduction: Reduction = reduction
+        self._kernel_cpu = _make_gaussian_kernel(sigma, kernel_size)
+        self._device_kernels: dict[torch.device, Tensor] = {}
+        self.register_buffer("kernel", self._kernel_cpu.clone(), persistent=False)
+
+    def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
+        # 迁移设备/精度时清空旧设备缓存，避免 .cpu()/.to() 后残留旧设备张量。
+        self._device_kernels.clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        state.pop("_device_kernels", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._device_kernels = {}
+
+    def _resolve_kernel(self, device: torch.device) -> Tensor:
+        buf = self.get_buffer("kernel")
+        if buf.device == device and buf.dtype == torch.float32:
+            return buf
+        cached = self._device_kernels.get(device)
+        if cached is None:
+            cached = self._kernel_cpu.to(device=device, dtype=torch.float32)
+            self._device_kernels[device] = cached
+        return cached
+
+    def forward(self, prediction: Tensor, target: Tensor) -> Tensor:
         if prediction.shape != target.shape:
             raise ValueError(f"blurred L1 input shape mismatch: {tuple(prediction.shape)} != {tuple(target.shape)}")
-        if prediction.shape[-2:] != (resolution, resolution):
-            raise ValueError(f"blurred L1 expected {resolution}x{resolution}, got {tuple(prediction.shape[-2:])}")
-        if cached_kernel.device != prediction.device:
-            cached_kernel = kernel_cpu.to(device=prediction.device)
-
-        # 当前 ROCm/CUDA 测试中 3-channel depthwise Gaussian conv 的 FP32 路径比 autocast BF16/FP16 更快，
-        # 同时避免低精度 kernel/卷积给重建误差额外引入量化噪声。
+        if prediction.shape[-2:] != (self.resolution, self.resolution):
+            raise ValueError(f"blurred L1 expected {self.resolution}x{self.resolution}, got {tuple(prediction.shape[-2:])}")
         with autocast(device_type=prediction.device.type, enabled=False):
-            difference = _gaussian_blur(prediction.float() - target.float(), cached_kernel).abs_()
-            return weight * _reduce_loss(difference, reduction)
+            kernel = self._resolve_kernel(prediction.device)
+            difference = _gaussian_blur(prediction.float() - target.float(), kernel).abs_()
+            return self.weight * _reduce_loss(difference, self.reduction)
 
-    return loss
+
+def make_blurred_l1_loss(weight: float, resolution: int, reduction: Reduction = "mean", *, blur_divisor: int = 384) -> BlurredL1Loss:
+    """创建 Gaussian blur 后的 L1 重建损失模块。"""
+    return BlurredL1Loss(weight=weight, resolution=resolution, reduction=reduction, blur_divisor=blur_divisor)
 
 
 def r1_reg_loss(real_score: Tensor, real_image: Tensor, gamma: float = 10.0) -> Tensor:
-    """计算 R1 判别器梯度惩罚。
-
-    对每个真实样本计算 ``||∇_x D(x)||²``，取批次均值后乘以 ``gamma / 2``。
-
-    参数:
-        real_score: 判别器对 ``real_image`` 的输出，必须保留到输入的计算图。
-        real_image: 真实图像张量，必须设置 ``requires_grad=True``。
-        gamma: R1 正则强度，必须非负。
-
-    返回:
-        标量 R1 损失。
-
-    异常:
-        ValueError: ``gamma`` 为负数，或 ``real_image`` 未启用梯度。"""
+    """计算 R1 判别器梯度惩罚。"""
     if gamma < 0:
-        raise ValueError(f"gamma must be non-negative, got {gamma}")
+        raise ValueError("gamma must be non-negative")
     if not real_image.requires_grad:
-        raise ValueError("real_image must have requires_grad=True before the discriminator forward pass")
+        raise ValueError("real_image must have requires_grad=True for R1 regularization")
 
-    gradients = torch.autograd.grad(
+    (gradients,) = torch.autograd.grad(
         outputs=real_score.sum(),
         inputs=real_image,
         create_graph=True,
         only_inputs=True,
-    )[0]
-    penalty = gradients.square().flatten(1).sum(dim=1)
-    return penalty.mean() * (gamma / 2)
+    )
+    gradient_penalty = gradients.float().square().flatten(1).sum(dim=1).mean()
+    return 0.5 * gamma * gradient_penalty

@@ -4,12 +4,11 @@
 NVIDIA DALI 还是可移植 PyTorch 实现由本模块内部根据当前 PyTorch 后端选择。
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import torch
-from torch import Tensor
 
-from .dataloader_common import ImageDecoderBackend, ImageSource
+from .dataloader_common import ImageDecoderBackend, ImageSource, TrainingBatch
 
 
 class TrainingDataLoader:
@@ -43,13 +42,20 @@ class TrainingDataLoader:
             **config,
         )
 
-    def next(self) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """返回 ``src``、``dst``、``dst_canonical``、``theta_restore`` 、``same_mask`` 与 ``src_identity_faces``（RGB、112×112、[-1, 1]）；same_mask 标记同身份重建。"""
+    def __iter__(self) -> Iterator[TrainingBatch]:
+        return self
+
+    def __next__(self) -> TrainingBatch:
         return self._loader.next()
+
+    def next(self) -> TrainingBatch:
+        """返回 ``TrainingBatch(src, dst, dst_canonical, theta_restore, same_mask, identity_faces)``。"""
+        return next(self)
 
 
 __all__ = [
     "ImageDecoderBackend",
     "ImageSource",
+    "TrainingBatch",
     "TrainingDataLoader",
 ]

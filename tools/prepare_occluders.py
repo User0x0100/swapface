@@ -20,8 +20,8 @@ def prepare_occluders(images: Path, masks: Path, output: Path) -> int:
             alpha = alpha.convert("L")
             if alpha.size != rgb.size:
                 alpha = alpha.resize(rgb.size, Image.Resampling.BILINEAR)
-            rgba = rgb.copy()
-            rgba.putalpha(alpha)
+            rgb.putalpha(alpha)
+            rgba = rgb
             bounds = rgba.getchannel("A").getbbox()
             if bounds is None:
                 raise ValueError(f"遮挡素材完全透明：{image_path}")

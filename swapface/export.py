@@ -27,6 +27,11 @@ DEFAULT_ID_ENCODER_PROVIDER_NAME = IDEncoderProvider.BLENDFACE.name
 class OnnxExportOptions:
     optimize: bool = False
     opset_version: int | None = None
+    report: bool = True
+
+
+def _image_tensor_shape(batch_size: int, resolution: int, channels: int, *, nhwc: bool) -> tuple[int, int, int, int]:
+    return (batch_size, resolution, resolution, channels) if nhwc else (batch_size, channels, resolution, resolution)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -99,7 +104,7 @@ def export_to_onnx(
             dynamo=True,
             optimize=options.optimize,
             verify=False,
-            report=True,
+            report=options.report,
             profile=False,
             dump_exported_program=False,
             external_data=False,
@@ -115,7 +120,7 @@ def export_to_onnx(
         "swapface.export.dynamo": "true",
         "swapface.export.optimize": str(options.optimize).lower(),
         "swapface.export.verify": "false",
-        "swapface.export.report": "true",
+        "swapface.export.report": str(options.report).lower(),
         "swapface.export.profile": "false",
         "swapface.export.dump_exported_program": "false",
         "swapface.export.external_data": "false",
@@ -126,7 +131,7 @@ def export_to_onnx(
 
     print(f"模型成功导出到: {output_path}")
     print(f"导出目录: {export_dir_path}")
-    print(f"ONNX: opset={actual_opset}, optimize={options.optimize}, verify=False, report=True")
+    print(f"ONNX: opset={actual_opset}, optimize={options.optimize}, verify=False, report={options.report}")
     return output_path
 
 
@@ -188,12 +193,8 @@ def export_swapface(
         hq_checkpoint=hq_checkpoint,
     )
 
-    if nhwc:
-        wrapped = SwapFaceNHWCAdapter(runtime).to(target_device)
-        x = torch.randn((batch_size, image_resolution, image_resolution, image_channels), device=target_device, dtype=torch.float32)
-    else:
-        wrapped = runtime.to(target_device)
-        x = torch.randn((batch_size, image_channels, image_resolution, image_resolution), device=target_device, dtype=torch.float32)
+    wrapped = (SwapFaceNHWCAdapter(runtime) if nhwc else runtime).to(target_device)
+    x = torch.randn(_image_tensor_shape(batch_size, image_resolution, image_channels, nhwc=nhwc), device=target_device, dtype=torch.float32)
 
     identity_embedding = torch.randn((batch_size, identity_dim), device=target_device, dtype=torch.float32)
     output_path = export_to_onnx(
@@ -211,25 +212,27 @@ def export_swapface(
 
 
 def export_hq_refiner(
-    checkpoint_path: str,
+    checkpoint_path: str | Path,
     batch_size: int = 1,
     nhwc: bool = True,
-    device: str = "cuda",
-    output_dir: str = "onnx_export",
+    device: str = "cpu",
+    output_dir: str | Path = "onnx_export",
     file_prefix: str = "hq-refiner",
     export_options: OnnxExportOptions | None = None,
     export_dir: str | os.PathLike | None = None,
 ) -> Path:
     if batch_size <= 0:
-        raise ValueError("batch_size must be positive")
+        raise ValueError("batch_size 必须为正数")
+    target_device = torch.device(device)
     model, step = load_hq_refiner(checkpoint_path)
     resolution = model.network_cfg["input_resolution"]
-    wrapped = HQRefinerNHWCAdapter(model) if nhwc else model
-    shape = (batch_size, resolution, resolution, 3) if nhwc else (batch_size, 3, resolution, resolution)
-    output = model.img_resolution
-    original_shape = (batch_size, output, output, 3) if nhwc else (batch_size, 3, output, output)
+    wrapped = (HQRefinerNHWCAdapter(model) if nhwc else model).to(target_device)
+    shape = _image_tensor_shape(batch_size, resolution, 3, nhwc=nhwc)
+    original_shape = _image_tensor_shape(batch_size, model.img_resolution, 3, nhwc=nhwc)
     return export_to_onnx(
-        wrapped, (torch.randn(shape), torch.randn(original_shape)), output_dir=output_dir,
+        wrapped,
+        (torch.randn(shape, device=target_device), torch.randn(original_shape, device=target_device)),
+        output_dir=output_dir,
         file_prefix=f"{file_prefix}-{step}",
         metadata={key: value for key, value in ONNX_CONTRACT.items() if key != "swapface.identity_alignment"} | {
             "swapface.kind": "hq_refiner", "swapface.face_alignment": model.face_alignment,
@@ -258,12 +261,8 @@ def export_id_encoder(
     provider = IDEncoderProvider[provider_name]
     encoder = IDEncoder(provider)
 
-    if nhwc:
-        wrapped = IDEncoderNHWCAdapter(encoder).to(target_device).eval()
-        x = torch.randn((batch_size, 112, 112, 3), device=target_device, dtype=torch.float32)
-    else:
-        wrapped = encoder.to(target_device).eval()
-        x = torch.randn((batch_size, 3, 112, 112), device=target_device, dtype=torch.float32)
+    wrapped = (IDEncoderNHWCAdapter(encoder) if nhwc else encoder).to(target_device).eval()
+    x = torch.randn(_image_tensor_shape(batch_size, 112, 3, nhwc=nhwc), device=target_device, dtype=torch.float32)
 
     return export_to_onnx(
         wrapped,
@@ -292,10 +291,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ── 公共参数工厂 ──────────────────────────────────────────────────────────
-    def add_common(p: argparse.ArgumentParser) -> None:
+    def add_common(p: argparse.ArgumentParser, *, device: str = "cuda", device_help: str = "IDEncoder 导出设备（Generator 导出固定使用 CPU）") -> None:
         p.add_argument("--batch-size", type=int, default=1, metavar="N", help="导出时的 batch size")
         p.add_argument("--nchw", action="store_true", help="使用 NCHW 布局（默认 NHWC）")
-        p.add_argument("--device", default="cuda", help="IDEncoder 导出设备（Generator 导出固定使用 CPU）")
+        p.add_argument("--device", default=device, help=device_help)
         p.add_argument("--output-dir", default="onnx_export", help="ONNX 文件输出目录")
         p.add_argument("--file-prefix", default="swapface", help="ONNX 文件名")
         p.add_argument("--optimize", action="store_true", help="启用 torch.onnx.export 图优化；SwapFace 默认关闭")
@@ -309,7 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hq = sub.add_parser("hq-refiner", help="导出独立 HQRefiner")
     p_hq.add_argument("--checkpoint", required=True, metavar="PATH")
-    add_common(p_hq)
+    add_common(p_hq, device="cpu", device_help="独立 HQRefiner 导出设备（默认 cpu，可指定 cuda 或 cuda:0）")
     p_hq.set_defaults(file_prefix="hq-refiner")
 
     # ── split 子命令：InSwapper / StyleGAN2 均使用身份参数预计算 ──

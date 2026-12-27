@@ -157,7 +157,8 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
         before = copy.deepcopy(trainer.net_g.state_dict())
         frozen = trainer.frozen_inswapper
         assert not frozen.training and all(not p.requires_grad for p in frozen.parameters())
-        assert not (set(map(id, frozen.parameters())) & set(map(id, trainer._train_g_params)))
+        optim_param_ids = {id(p) for group in trainer.optim_g.param_groups for p in group["params"]}
+        assert not (set(map(id, frozen.parameters())) & optim_param_ids)
         original_save_sample = trainer._save_sample
 
         def stop_after_sample(*args, **kwargs):
@@ -176,7 +177,8 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
         assert (run / "samples/step_000000001.png").is_file()
         path = run / "checkpoints/step_000000001.pth"
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-        assert checkpoint["training_config"] == {"semantics_version": 25, "precision": "fp32"}
+        from swapface.train import TRAINING_SEMANTICS_VERSION
+        assert checkpoint["training_config"] == {"semantics_version": TRAINING_SEMANTICS_VERSION, "precision": "fp32"}
         assert isinstance(trainer.net_g, HQRefiner)
         assert isinstance(frozen, Generator)
         assert checkpoint["net_g"]["network_cfg"] == {"type": "hq_refiner", **{k: v for k, v in resolved["hq"].items() if k != "inswapper_checkpoint"}}
@@ -242,14 +244,14 @@ def test_hq_reference_sampling_and_visible_preview(tmp_path, monkeypatch):
         low[:, :, :, ::2] = 1.4
         monkeypatch.setattr(trainer, "_hq_input", lambda *args: low)
         captured = {}
-        original_row = train_module._sample_row_bgr
+        original_row = train_module.render_sample_row_rgb
 
         def capture(images, label, nrow):
             if label == "HQ INPUT / LR":
                 captured[label] = images.detach().clone()
             return original_row(images, label, nrow)
 
-        monkeypatch.setattr(train_module, "_sample_row_bgr", capture)
+        monkeypatch.setattr(train_module, "render_sample_row_rgb", capture)
         batch = trainer._next_training_batch()
         trainer._save_sample(tuple(x[:1] for x in batch[:6]), batch[:6],
                              batch[6][:1] if batch[6] is not None else None, batch[6],
@@ -372,7 +374,7 @@ def test_antialias_preserves_training_semantics_version(network_type):
     checkpoint = {"net_g": {"network_cfg": {"type": network_type}},
                   "training_config": {"semantics_version": 25, "precision": "fp32"}}
     assert _require_training_config(checkpoint) == checkpoint["training_config"]
-    for other_version in (24, 30, 31):
+    for other_version in (24, 26, 30, 31):
         checkpoint["training_config"]["semantics_version"] = other_version
         with pytest.raises(ValueError, match="训练语义版本不匹配"):
             _require_training_config(checkpoint)

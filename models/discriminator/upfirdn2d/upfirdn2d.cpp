@@ -9,7 +9,6 @@
 #include "upfirdn2d.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/csrc/autograd/custom_function.h>
 #include <torch/extension.h>
 
 //------------------------------------------------------------------------
@@ -19,11 +18,13 @@ static torch::Tensor upfirdn2d(torch::Tensor x, torch::Tensor f, int64_t upx, in
 
   // Validate arguments.
   TORCH_CHECK(x.is_cuda(), "x must reside on CUDA device");
+  TORCH_CHECK(x.is_floating_point(), "x must be a floating-point tensor");
   TORCH_CHECK(f.device() == x.device(), "f must reside on the same device as x");
   TORCH_CHECK(f.dtype() == torch::kFloat, "f must be float32");
   TORCH_CHECK(x.numel() <= INT_MAX, "x is too large");
   TORCH_CHECK(f.numel() <= INT_MAX, "f is too large");
   TORCH_CHECK(x.dim() == 4, "x must be rank 4");
+  TORCH_CHECK(x.size(2) >= 1 && x.size(3) >= 1, "x spatial dimensions must be at least 1x1");
   TORCH_CHECK(f.dim() == 2, "f must be rank 2");
   TORCH_CHECK(f.size(0) >= 1 && f.size(1) >= 1, "f must be at least 1x1");
   TORCH_CHECK(upx >= 1 && upy >= 1, "upsampling factor must be at least 1");
@@ -36,6 +37,9 @@ static torch::Tensor upfirdn2d(torch::Tensor x, torch::Tensor f, int64_t upx, in
   TORCH_CHECK(outW >= 1 && outH >= 1, "output must be at least 1x1");
   torch::Tensor y = torch::empty({x.size(0), x.size(1), outH, outW}, x.options(), x.suggest_memory_format());
   TORCH_CHECK(y.numel() <= INT_MAX, "output is too large");
+  if (y.numel() == 0) {
+    return y;
+  }
 
   // Initialize CUDA kernel parameters.
   upfirdn2d_kernel_params p;
@@ -59,9 +63,6 @@ static torch::Tensor upfirdn2d(torch::Tensor x, torch::Tensor f, int64_t upx, in
   // Choose CUDA kernel.
   upfirdn2d_kernel_spec spec;
   AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, x.scalar_type(), "upfirdn2d_cuda", [&] { spec = choose_upfirdn2d_kernel<scalar_t>(p); });
-
-  // AT_DISPATCH_FLOATING_TYPES_AND_HALF(x.scalar_type(), "upfirdn2d_cuda", [&]
-  //                                     { spec = choose_upfirdn2d_kernel<scalar_t>(p); });
 
   // Set looping options.
   p.loopMajor = (p.sizeMajor - 1) / 16384 + 1;
@@ -88,35 +89,8 @@ static torch::Tensor upfirdn2d(torch::Tensor x, torch::Tensor f, int64_t upx, in
   return y;
 }
 
-at::Tensor upfirdn2d_meta(torch::Tensor x, torch::Tensor f, int64_t upx, int64_t upy, int64_t downx, int64_t downy, int64_t padx0, int64_t padx1, int64_t pady0, int64_t pady1, bool flip,
-                          double gain) {
-  TORCH_CHECK(x.dim() == 4, "Expected NCHW");
-
-  int64_t N = x.size(0);
-  int64_t C = x.size(1);
-  int64_t H = x.size(2);
-  int64_t W = x.size(3);
-
-  int64_t kernel_h = f.size(0);
-  int64_t kernel_w = f.size(1);
-
-  int64_t out_h = (H * upy + pady0 + pady1 - kernel_h) / downy + 1;
-  int64_t out_w = (W * upx + padx0 + padx1 - kernel_w) / downx + 1;
-
-  return at::empty({N, C, out_h, out_w}, x.options().device(at::kMeta));
-}
-
-//------------------------------------------------------------------------
-
-// PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
-// {
-//     m.def("upfirdn2d", &upfirdn2d);
-// }
-
 //------------------------------------------------------------------------
 
 TORCH_LIBRARY(upfirdn2d, m) { m.def("upfirdn2d(Tensor x, Tensor f, int upx, int upy, int downx, int downy, int padx0, int padx1, int pady0, int pady1, bool flip_filter, float gain) -> Tensor"); }
-
-TORCH_LIBRARY_IMPL(upfirdn2d, Meta, m) { m.impl("upfirdn2d", upfirdn2d_meta); }
 
 TORCH_LIBRARY_IMPL(upfirdn2d, CUDA, m) { m.impl("upfirdn2d", upfirdn2d); }

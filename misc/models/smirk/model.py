@@ -26,39 +26,29 @@ SMIRK_SHA256 = "26b234e3cc31a5de226bcba4321bb5d7343a2ad48234c028b57a1c2f8c2d22d0
 def _download_smirk_checkpoint() -> Path:
     """Fetch into the standard HF Hub cache; check identity before deserializing."""
     path = Path(hf_hub_download(repo_id=SMIRK_REPOSITORY_ID, filename=SMIRK_FILENAME, revision=SMIRK_REVISION))
-    sha = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(block)
-    if sha.hexdigest() != SMIRK_SHA256:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != SMIRK_SHA256:
         raise ValueError(f"SMIRK checkpoint SHA-256 校验失败：{path}")
     return path
 
 
-class _ImageHead(nn.Module):
-    def __init__(self, backbone_name: str, num_outputs: int):
-        super().__init__()
-        try:
-            import timm
-        except ImportError as exc:
-            raise RuntimeError("启用 SMIRK 损失需要安装 timm（uv sync --group nvidia 或 rocm）") from exc
-        # SMIRK checkpoint must provide all model weights. Do not implicitly fetch
-        # unrelated ImageNet weights, which would mask an incomplete checkpoint.
-        self.encoder = timm.create_model(backbone_name, pretrained=False, features_only=True)
-        channels = self.encoder.feature_info[-1]["num_chs"]
-        self.output = nn.Linear(channels, num_outputs)
-
-    def forward(self, images: Tensor) -> Tensor:
-        features = self.encoder(images)[-1]
-        return self.output(F.adaptive_avg_pool2d(features, 1).flatten(1))
+def _build_backbone_and_head(backbone_name: str, num_outputs: int) -> tuple[nn.Module, nn.Linear]:
+    try:
+        import timm
+    except ImportError as exc:
+        raise RuntimeError("启用 SMIRK 损失需要安装 timm（uv sync）") from exc
+    # SMIRK checkpoint must provide all model weights. Do not implicitly fetch unrelated ImageNet weights.
+    encoder = timm.create_model(backbone_name, pretrained=False, features_only=True)
+    channels = encoder.feature_info[-1]["num_chs"]
+    return encoder, nn.Linear(channels, num_outputs)
 
 
 class _PoseEncoder(nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        head = _ImageHead("tf_mobilenetv3_small_minimal_100", 6)
-        self.encoder = head.encoder
-        self.pose_cam_layers = nn.Sequential(head.output)
+        self.encoder, head = _build_backbone_and_head("tf_mobilenetv3_small_minimal_100", 6)
+        self.pose_cam_layers = nn.Sequential(head)
 
     def forward(self, images: Tensor) -> dict[str, Tensor]:
         feat = F.adaptive_avg_pool2d(self.encoder(images)[-1], 1).flatten(1)
@@ -78,11 +68,10 @@ def _straight_through_clamp(value: Tensor, minimum: float, maximum: float) -> Te
 
 
 class _ExpressionEncoder(nn.Module):
-    def __init__(self, n_exp: int = 50):
+    def __init__(self, n_exp: int = 50) -> None:
         super().__init__()
-        head = _ImageHead("tf_mobilenetv3_large_minimal_100", n_exp + 5)
-        self.encoder = head.encoder
-        self.expression_layers = nn.Sequential(head.output)
+        self.encoder, head = _build_backbone_and_head("tf_mobilenetv3_large_minimal_100", n_exp + 5)
+        self.expression_layers = nn.Sequential(head)
         self.n_exp = n_exp
 
     def forward(self, images: Tensor) -> dict[str, Tensor]:

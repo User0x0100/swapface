@@ -40,14 +40,15 @@ def test_downfirdn2d_rejects_invalid_prefilter() -> None:
 def test_downblock_matches_stylegan2_reference(resolution: int, in_ch: int, out_ch: int) -> None:
     block = FIRDownBlock(in_ch, out_ch)
     assert block.conv1.stride == (2, 2) and block.conv1.padding == (0, 0)
-    assert block.shortcut_conv.stride == (2, 2) and block.shortcut_conv.padding == (0, 0)
+    assert block.shortcut_conv.stride == (1, 1) and block.shortcut_conv.padding == (0, 0)
     assert (block.residual_filter.padx0, block.residual_filter.padx1) == (2, 2)
     assert (block.shortcut_filter.padx0, block.shortcut_filter.padx1) == (1, 1)
-    assert block.residual_filter.downx == block.shortcut_filter.downx == 1
+    assert block.residual_filter.downx == block.residual_filter.downy == 1
+    assert block.shortcut_filter.downx == block.shortcut_filter.downy == 2
 
     x = torch.randn(2, in_ch, resolution, resolution, requires_grad=True)
     actual = block(x)
-    shortcut = block.shortcut_conv(_reference_blur(x, 1))
+    shortcut = F.conv2d(_reference_blur(x, 1), block.shortcut_conv.weight, stride=2)
     residual = F.leaky_relu(block.conv0(x), 0.2)
     residual = F.leaky_relu(block.conv1(_reference_blur(residual, 2)), 0.2)
     expected = (shortcut + residual) / math.sqrt(2)

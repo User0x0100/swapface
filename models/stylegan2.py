@@ -12,8 +12,62 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .discriminator.upfirdn2d import UpFIRDn2d, upfirdn2d
-from .discriminator.upfirdn2d.upfirdn2d import setup_filter
+from .fir import FIRBlur, UpFIRDn2d
+
+
+def _scaled_leaky_relu(x: Tensor) -> Tensor:
+    return F.leaky_relu(x, negative_slope=0.2) * math.sqrt(2.0)
+
+
+def modulated_conv2d_forward(
+    x: Tensor,
+    weight: Tensor,
+    style: Tensor,
+    *,
+    scale: float,
+    in_ch: int,
+    out_ch: int,
+    kernel_size: int,
+    demodulate: bool,
+    upsample: bool,
+    blur: nn.Module | None,
+) -> Tensor:
+    """Shared StyleGAN2 modulated/demodulated Conv2d forward for training and split inference."""
+    batch, channels, height, width = x.shape
+    modulated = weight * scale * style.reshape(batch, 1, in_ch, 1, 1)
+    if demodulate:
+        demod = torch.rsqrt(modulated.float().square().sum(dim=(2, 3, 4)) + 1e-8)
+        modulated = modulated * demod.to(modulated.dtype).reshape(batch, out_ch, 1, 1, 1)
+
+    if upsample:
+        modulated = modulated.transpose(1, 2).reshape(batch * in_ch, out_ch, kernel_size, kernel_size)
+        x = F.conv_transpose2d(x.reshape(1, batch * channels, height, width), modulated, stride=2, groups=batch)
+        x = x.reshape(batch, out_ch, x.shape[-2], x.shape[-1])
+        assert blur is not None
+        return blur(x)
+
+    modulated = modulated.reshape(batch * out_ch, in_ch, kernel_size, kernel_size)
+    x = F.conv2d(x.reshape(1, batch * channels, height, width), modulated, padding=kernel_size // 2, groups=batch)
+    return x.reshape(batch, out_ch, height, width)
+
+
+def styled_conv_postprocess(
+    x: Tensor,
+    bias: Tensor,
+    *,
+    inject_target: bool,
+    inject_mode: str,
+    inject_gain: Tensor | None,
+    target_feat: Tensor | None,
+) -> Tensor:
+    """Shared target-feature injection + bias + scaled LeakyReLU."""
+    if inject_target:
+        if target_feat is None:
+            raise ValueError("target_feat is required for an enabled injection layer")
+        assert inject_gain is not None
+        injected = inject_gain * target_feat
+        x = torch.cat((x, injected), dim=1) if inject_mode == "concat" else x + injected
+    return _scaled_leaky_relu(x + bias)
 
 
 class EqualLinear(nn.Module):
@@ -27,28 +81,14 @@ class EqualLinear(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         x = F.linear(x, self.weight * self.scale, self.bias * self.lr_mul)
-        if self.activate:
-            x = F.leaky_relu(x, negative_slope=0.2) * math.sqrt(2.0)
-        return x
+        return _scaled_leaky_relu(x) if self.activate else x
 
 
 class PixelNorm(nn.Module):
+    """Per-sample channel RMS norm; kept explicit because CUDA nn.RMSNorm lowers to aten._fused_rms_norm which ONNX cannot export."""
+
     def forward(self, x: Tensor) -> Tensor:
         return x * torch.rsqrt(x.square().mean(dim=1, keepdim=True) + 1e-8)
-
-
-class FIRBlur(nn.Module):
-    """Apply the repository's existing UpFirDn kernel with StyleSwap padding."""
-
-    def __init__(self, kernel: Sequence[int], padding: tuple[int, int], gain: float = 1.0) -> None:
-        super().__init__()
-        self.register_buffer("kernel", setup_filter(list(kernel)), persistent=False)
-        self.padding = padding
-        self.gain = gain
-
-    def forward(self, x: Tensor) -> Tensor:
-        p0, p1 = self.padding
-        return upfirdn2d(x, self.kernel, 1, 1, 1, 1, p0, p1, p0, p1, False, self.gain)
 
 
 class ModulatedConv2d(nn.Module):
@@ -67,26 +107,23 @@ class ModulatedConv2d(nn.Module):
             # StyleGAN2 transposed convolution produces (2 * H + 1);
             # FIR filtering with these pads returns precisely 2 * H.
             p = len(blur_kernel) - 2 - (kernel_size - 1)
-            self.blur = FIRBlur(blur_kernel, ((p + 1) // 2 + 1, p // 2 + 1), gain=4.0)
+            self.blur: FIRBlur | None = FIRBlur(blur_kernel, ((p + 1) // 2 + 1, p // 2 + 1), gain=4.0)
+        else:
+            self.blur = None
 
     def forward(self, x: Tensor, w: Tensor) -> Tensor:
-        batch, channels, height, width = x.shape
-        style = self.modulation(w).reshape(batch, 1, self.in_ch, 1, 1)
-        weight = self.weight * self.scale * style
-        if self.demodulate:
-            demod = torch.rsqrt(weight.float().square().sum(dim=(2, 3, 4)) + 1e-8)
-            weight = weight * demod.to(weight.dtype).reshape(batch, self.out_ch, 1, 1, 1)
-
-        if self.upsample:
-            weight = weight.reshape(batch, self.out_ch, self.in_ch, self.kernel_size, self.kernel_size)
-            weight = weight.transpose(1, 2).reshape(batch * self.in_ch, self.out_ch, self.kernel_size, self.kernel_size)
-            x = F.conv_transpose2d(x.reshape(1, batch * channels, height, width), weight, stride=2, groups=batch)
-            x = x.reshape(batch, self.out_ch, x.shape[-2], x.shape[-1])
-            return self.blur(x)
-
-        weight = weight.reshape(batch * self.out_ch, self.in_ch, self.kernel_size, self.kernel_size)
-        x = F.conv2d(x.reshape(1, batch * channels, height, width), weight, padding=self.kernel_size // 2, groups=batch)
-        return x.reshape(batch, self.out_ch, height, width)
+        return modulated_conv2d_forward(
+            x,
+            self.weight,
+            self.modulation(w),
+            scale=self.scale,
+            in_ch=self.in_ch,
+            out_ch=self.out_ch,
+            kernel_size=self.kernel_size,
+            demodulate=self.demodulate,
+            upsample=self.upsample,
+            blur=self.blur,
+        )
 
 
 class StyledConv(nn.Module):
@@ -116,28 +153,40 @@ class StyledConv(nn.Module):
         self.bias = nn.Parameter(torch.zeros(1, self.output_channels, 1, 1))
 
     def forward(self, x: Tensor, w: Tensor, target_feat: Tensor | None = None) -> Tensor:
-        x = self.conv(x, w)
-        if self.inject_target:
-            if target_feat is None:
-                raise ValueError("target_feat is required for an enabled injection layer")
-            injected = self.inject_gain * target_feat
-            if self.inject_mode == "concat":
-                x = torch.cat((x, injected), dim=1)
-            else:
-                x = x + injected
-        return F.leaky_relu(x + self.bias, negative_slope=0.2) * math.sqrt(2.0)
+        return styled_conv_postprocess(
+            self.conv(x, w),
+            self.bias,
+            inject_target=self.inject_target,
+            inject_mode=self.inject_mode,
+            inject_gain=getattr(self, "inject_gain", None),
+            target_feat=target_feat,
+        )
 
 
 class ToOutput(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, w_dim: int, *, upsample: bool, blur_kernel: Sequence[int]) -> None:
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        w_dim: int,
+        *,
+        upsample: bool,
+        blur_kernel: Sequence[int],
+        bias: bool = True,
+        fp32_out: bool = False,
+    ) -> None:
         super().__init__()
         self.conv = ModulatedConv2d(in_ch, out_ch, w_dim, kernel_size=1, demodulate=False)
-        self.bias = nn.Parameter(torch.zeros(1, out_ch, 1, 1))
+        self.bias: nn.Parameter | None = nn.Parameter(torch.zeros(1, out_ch, 1, 1)) if bias else None
         self.upsample = UpFIRDn2d(filt_size=len(blur_kernel)) if upsample else None
+        self.fp32_out = fp32_out
 
     def forward(self, x: Tensor, w: Tensor, previous: Tensor | None) -> Tensor:
         out = self.conv(x, w)
-        out = out + self.bias
+        if self.bias is not None:
+            out = out + self.bias
+        if self.fp32_out:
+            out = out.float()
         if previous is not None:
             assert self.upsample is not None
             out = out + self.upsample(previous)
@@ -149,20 +198,11 @@ def mask_probability(logits: Tensor) -> Tensor:
     return torch.sigmoid(logits.float())
 
 
-class ToMask(nn.Module):
+class ToMask(ToOutput):
     """Accumulate Mask logits across synthesis resolutions, without intermediate sigmoid."""
 
     def __init__(self, in_ch: int, w_dim: int, *, upsample: bool, blur_kernel: Sequence[int]) -> None:
-        super().__init__()
-        self.conv = ModulatedConv2d(in_ch, 1, w_dim, kernel_size=1, demodulate=False)
-        self.upsample = UpFIRDn2d(filt_size=len(blur_kernel)) if upsample else None
-
-    def forward(self, x: Tensor, w: Tensor, previous_logits: Tensor | None) -> Tensor:
-        logits = self.conv(x, w).float()
-        if previous_logits is not None:
-            assert self.upsample is not None
-            logits = logits + self.upsample(previous_logits)
-        return logits
+        super().__init__(in_ch, 1, w_dim, upsample=upsample, blur_kernel=blur_kernel, bias=False, fp32_out=True)
 
 
 def stylegan2_mask_layer_index(resolution: int) -> int:
@@ -192,8 +232,8 @@ class EqualConv2d(nn.Module):
     def __init__(self, in_ch: int, out_ch: int, kernel_size: int, *, downsample: bool, blur_kernel: Sequence[int]) -> None:
         super().__init__()
         if downsample:
-            p = len(blur_kernel) - 2 + kernel_size - 1
-            self.blur = FIRBlur(blur_kernel, ((p + 1) // 2, p // 2))
+            pad = (len(blur_kernel) - 2) + (kernel_size - 1)
+            self.blur: FIRBlur | None = FIRBlur(blur_kernel, ((pad + 1) // 2, pad // 2))
         else:
             self.blur = None
         self.weight = nn.Parameter(torch.randn(out_ch, in_ch, kernel_size, kernel_size))
@@ -206,7 +246,7 @@ class EqualConv2d(nn.Module):
         if self.blur is not None:
             x = self.blur(x)
         x = F.conv2d(x, self.weight * self.scale, bias=self.bias, stride=self.stride, padding=self.padding)
-        return F.leaky_relu(x, negative_slope=0.2) * math.sqrt(2.0)
+        return _scaled_leaky_relu(x)
 
 
 class AttributeEncoder(nn.Module):

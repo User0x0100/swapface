@@ -10,8 +10,7 @@ from torch import Tensor, nn
 
 from ...models import MODEL_REPOSITORY_ID
 from .adaface import IR_101
-from .iresnet import iresnet50, iresnet100, w600k_iresnet50
-from .qcface_iresnet import qcface_iresnet100
+from .iresnet import iresnet50, iresnet100, qcface_iresnet100, w600k_iresnet50
 from .vit import plsc_face_vit_b, transface_b, transface_l, transface_s
 
 ID_ENCODER_INPUT_SIZE = (112, 112)
@@ -126,14 +125,3 @@ class IDEncoder(nn.Module):
             x = (x - input_mean) / input_std
         features = self.backbone(x)
         return F.normalize(features, p=2, dim=1)
-
-
-if __name__ == "__main__":
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    id_encoder = IDEncoder(IDEncoderProvider.MS1MV3_ADAFACE_R100).to(device)
-
-    id_encoder = torch.compile(id_encoder, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
-
-    x = torch.randn((2, 3, 112, 112), device=device, dtype=torch.float)
-    feat = id_encoder(x)
-    print(feat.shape)

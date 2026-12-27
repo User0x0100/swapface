@@ -55,6 +55,32 @@ def test_checkpoint_snapshot_immutable_and_preserves_metadata():
     assert saved["weight"].device.type == "cpu"
 
 
+def test_checkpoint_slot_available_before_write_finishes(tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original_save = torch.save
+
+    def slow_save(snapshot, path):
+        entered.set()
+        assert release.wait(10)
+        original_save(snapshot, path)
+
+    monkeypatch.setattr(training_io.torch, "save", slow_save)
+    io = TrainingIO(RunPaths.from_root(tmp_path / "run"))
+    try:
+        assert io.submit_checkpoint({"step": 1})
+        assert entered.wait(5)
+        assert io.wait_for_checkpoint_slot(timeout=0)
+        assert io.submit_checkpoint({"step": 2})
+        assert not io.wait_for_checkpoint_slot(timeout=0)
+        release.set()
+        assert io.wait_for_checkpoint_slot(timeout=5)
+    finally:
+        release.set()
+        assert io.close(timeout=10)
+    assert io.last_saved_step == 2
+    assert not io.wait_for_checkpoint_slot(timeout=0)
+
+
 def test_blocked_telemetry_does_not_block_checkpoint(tmp_path):
     entered, release = threading.Event(), threading.Event()
 
@@ -99,8 +125,11 @@ def test_writer_failure_reopens_and_sample_failure_skips(tmp_path, monkeypatch, 
         writers.append(writer)
         return writer
 
+    def fail_save(*_args, **_kwargs):
+        raise OSError(errno.EIO, "simulated sample save failure")
+
     io = TrainingIO(RunPaths.from_root(tmp_path / "run"), writer_factory=factory)
-    monkeypatch.setattr(training_io.cv2, "imwrite", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(training_io, "save_sample_png", fail_save)
     try:
         assert io.submit_metrics(1, ("loss",), [1.0])
         assert failed.wait(5)
@@ -236,10 +265,13 @@ def test_training_continues_during_noncritical_io_failures(tmp_path, monkeypatch
         def add_scalar(self, *args):
             raise OSError(errno.EIO, "simulated logging failure")
 
+    def fail_save(*_args, **_kwargs):
+        raise OSError(errno.EIO, "simulated sample save failure")
+
     monkeypatch.setattr("swapface.train.IDEncoder", Encoder)
     monkeypatch.setattr("losses.identity.IDEncoder", Encoder)
     monkeypatch.setattr("swapface.train.TrainingDataLoader", Loader)
-    monkeypatch.setattr(training_io.cv2, "imwrite", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(training_io, "save_sample_png", fail_save)
     config = resolve_train_config({
         "train": {"precision": "fp32", "device": "cuda", "batch_size": 2, "compile_module": False,
                   "log_interval": 1, "checkpoint_save_every": 1, "sample_save_every": 1},
@@ -316,7 +348,7 @@ def test_training_continues_during_noncritical_io_failures(tmp_path, monkeypatch
 
     monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
     monkeypatch.setattr(Trainer, "train", assert_resumed)
-    monkeypatch.setattr(sys, "argv", ["swapface.train", "--resume", str(paths.root)])
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "resume", str(paths.root)])
     training.main()
     assert saved.read_bytes() == before
 
@@ -365,8 +397,8 @@ def test_one_pending_preview_even_when_backend_blocked(tmp_path, monkeypatch):
     def slow_write(*args):
         entered.set()
         release.wait(5)
-        return False
-    monkeypatch.setattr(training_io.cv2, "imwrite", slow_write)
+        raise OSError(errno.EIO, "simulated slow write failure")
+    monkeypatch.setattr(training_io, "save_sample_png", slow_write)
     io = TrainingIO(RunPaths.from_root(tmp_path))
     try:
         assert io.submit_sample(1, np.zeros((4, 4, 3), dtype=np.uint8))

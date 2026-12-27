@@ -11,7 +11,7 @@ from torch import Tensor
 from torchcodec.decoders import VideoDecoder
 from torchvision.io import ImageReadMode, decode_image
 
-from misc.face_alignment import align_faces, invert_grid_theta, make_alignment_grid_theta, make_arcface128_to_arcface112_grid, make_ffhq_to_arcface_112_grid, transform_sampling_grid
+from misc.face_alignment import align_faces, make_alignment_grid_theta, make_arcface128_to_arcface112_grid, make_ffhq_to_arcface_112_grid, restore_faces_to_original, transform_sampling_grid
 from misc.models import ImageInputRange
 from misc.models.face_mask import FaceMasker
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
@@ -42,7 +42,7 @@ class SwapFace:
             with torch.cuda.device(self.device):
                 # Turing 等设备的软件 BF16 模拟比 FP32 更慢，仅启用原生 BF16。
                 self.bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
-        self.is_onnx = str(model_path).lower().endswith(".onnx")
+        self.is_onnx = Path(model_path).suffix.lower() == ".onnx"
         self.hq = None
         self.has_fused_hq = False
 
@@ -65,7 +65,7 @@ class SwapFace:
         print(f"Loaded step={self.training_step}, provider={self.id_encoder_provider.name}, alignment={self.face_alignment.upper()}")
         self.face_detector = RetinaFace(input_range=ImageInputRange.ZERO_TO_255).to(self.device).eval()
         self.id_encoder = IDEncoder(self.id_encoder_provider).to(self.device).eval()
-        self.face_masker = FaceMasker(input_range=ImageInputRange.MINUS_ONE_TO_ONE, mode="occlusion").to(self.device)  # occ 模型在 eval 模式下无法正常推理
+        self.face_masker = FaceMasker(input_range=ImageInputRange.MINUS_ONE_TO_ONE, mode="occlusion").to(self.device)
         self.alignment_template = (
             get_ffhq_alignment_template(self.img_resolution, self.device)
             if self.face_alignment == "ffhq"
@@ -241,71 +241,29 @@ class SwapFace:
 
     @staticmethod
     def _make_preview(original_frames: Tensor, swapped_faces: Tensor, grid_theta: Tensor, segment_lengths: list[int]) -> Tensor:
-        """返回原尺寸 RGB uint8 左右对比图，仅在受影响的人脸 ROI 内进行浮点还原。"""
-        height, width = original_frames.shape[-2:]
+        """返回原尺寸 RGB uint8 左右对比图，复用统一的 ROI 人脸还原实现。"""
         preview = torch.cat((original_frames, original_frames), dim=3)
-        if not swapped_faces.size(0):
-            return preview
-
-        # 映射对齐裁剪的四个角到源视频，外扩 2 个采样像素以容纳 bicubic 插值边缘。
-        pad = 1.0 + 4.0 / swapped_faces.shape[-1]
-        corners = grid_theta.new_tensor([[-pad, -pad], [-pad, pad], [pad, -pad], [pad, pad]])
-        coords = torch.matmul(corners, grid_theta[:, :, :2].transpose(1, 2)) + grid_theta[:, None, :, 2]
-        coords = (coords + 1.0) * coords.new_tensor([width / 2, height / 2]) - 0.5
-        lo = coords.amin(dim=1).floor().to(torch.int32)
-        hi = (coords.amax(dim=1) + 2).ceil().to(torch.int32)
-        # 高级索引会产生副本，必须直接夹取各列才能更新边界。
-        lo[:, 0].clamp_(0, width)
-        lo[:, 1].clamp_(0, height)
-        hi[:, 0].clamp_(0, width)
-        hi[:, 1].clamp_(0, height)
-        boxes = torch.cat((lo, hi), dim=1)
-        boxes_list = boxes.cpu().tolist()
-        inverses = invert_grid_theta(grid_theta)
-
-        offset = 0
-        for frame_index, count in enumerate(segment_lengths):
-            regions = [(offset + i, *boxes_list[offset + i]) for i in range(count)]
-            offset += count
-            regions = [(i, x0, y0, x1, y1) for i, x0, y0, x1, y1 in regions if x1 > x0 and y1 > y0]
-            if not regions:
-                continue
-            # 以所有人脸 ROI 的并集为画布，保留原版多脸重叠时的加权合成语义。
-            ux0, uy0 = min(v[1] for v in regions), min(v[2] for v in regions)
-            ux1, uy1 = max(v[3] for v in regions), max(v[4] for v in regions)
-            total = swapped_faces.new_zeros((3, uy1 - uy0, ux1 - ux0))
-            weights = swapped_faces.new_zeros((1, uy1 - uy0, ux1 - ux0))
-            for face_index, x0, y0, x1, y1 in regions:
-                roi_w, roi_h = x1 - x0, y1 - y0
-                inverse = inverses[face_index]
-                # 将 ROI 局部坐标映射回源图规范化坐标，再复合原图->人脸变换。
-                sx, sy = roi_w / width, roi_h / height
-                tx, ty = (2 * x0 + roi_w) / width - 1, (2 * y0 + roi_h) / height - 1
-                roi_theta = torch.stack(
-                    (inverse[:, 0] * sx, inverse[:, 1] * sy, inverse[:, 0] * tx + inverse[:, 1] * ty + inverse[:, 2]),
-                    dim=1,
-                ).unsqueeze(0)
-                grid = NF.affine_grid(roi_theta, (1, 3, roi_h, roi_w), align_corners=False)
-                face = swapped_faces[face_index:face_index + 1]
-                sampled = NF.grid_sample(face, grid, mode="bicubic", padding_mode="zeros", align_corners=False)
-                mask = NF.grid_sample(torch.ones_like(face[:, :1]), grid, mode="bicubic", padding_mode="zeros", align_corners=False)
-                ys, xs = slice(y0 - uy0, y1 - uy0), slice(x0 - ux0, x1 - ux0)
-                total[:, ys, xs].add_(sampled[0])
-                weights[:, ys, xs].add_(mask[0])
-
-            roi = preview[frame_index, :, uy0:uy1, width + ux0:width + ux1]
-            original = roi.float().div_(127.5).sub_(1.0)
-            mixed = torch.where(weights > 0.5, total / weights.clamp(min=1e-6), original)
-            roi.copy_(mixed.add_(1.0).mul_(127.5).clamp_(0, 255).to(torch.uint8))
+        right = preview[..., original_frames.size(3):]
+        restore_faces_to_original(right, swapped_faces, grid_theta, segment_lengths, inplace=True)
         return preview
 
     @torch.inference_mode()
     def _process_batch(self, frames: Tensor, identity_embedding: Tensor, full_resolution_detection: bool, profile: dict[str, float] | None = None) -> np.ndarray:
+        stream = torch.cuda.current_stream(self.device) if profile is not None and self.device.type == "cuda" else None
+        stage_events: list[tuple[str, torch.cuda.Event]] = []
+        start_event: torch.cuda.Event | None = None
+        if stream is not None:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record(stream)
+
         def mark(stage: str, started: float) -> float:
             if profile is None:
                 return started
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
+            if stream is not None:
+                event = torch.cuda.Event(enable_timing=True)
+                event.record(stream)
+                stage_events.append((stage, event))
+                return started
             now = time.perf_counter()
             profile[stage] = profile.get(stage, 0.0) + now - started
             return now
@@ -337,6 +295,12 @@ class SwapFace:
         started = mark("composite", started)
         result = preview[:, [2, 1, 0]].permute(0, 2, 3, 1).contiguous().cpu().numpy()
         mark("transfer", started)
+        if profile is not None and start_event is not None and stage_events:
+            stage_events[-1][1].synchronize()
+            previous = start_event
+            for stage, event in stage_events:
+                profile[stage] = profile.get(stage, 0.0) + previous.elapsed_time(event) * 1e-3
+                previous = event
         return result
 
     @torch.inference_mode()

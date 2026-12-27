@@ -6,12 +6,14 @@ import math
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import Tensor
 
 from misc.models.smirk import SMIRKEncoder
 
+from .base import FrozenTeacherLoss
 
-class SMIRKMotionLoss(nn.Module):
+
+class SMIRKMotionLoss(FrozenTeacherLoss):
     def __init__(
         self,
         *,
@@ -27,12 +29,8 @@ class SMIRKMotionLoss(nn.Module):
             raise ValueError(f"SMIRK 损失权重必须为有限非负数：{weights}")
         self.weights = weights
         self.encoder = encoder if encoder is not None else SMIRKEncoder()
+        self._freeze_teacher(self.encoder)
         self.eval()
-
-    def train(self, mode: bool = True) -> SMIRKMotionLoss:
-        # Never switch pretrained teacher into training mode (BN/Dropout).
-        super().train(False)
-        return self
 
     @staticmethod
     def _pose_matrix(axis_angle: Tensor) -> Tensor:
@@ -61,10 +59,11 @@ class SMIRKMotionLoss(nn.Module):
     def _preprocess(images: Tensor) -> Tensor:
         if images.ndim != 4 or images.shape[1] != 3:
             raise ValueError(f"SMIRK 需要 NCHW RGB 图像，实际 {tuple(images.shape)}")
-        # Official SMIRK demo: RGB [0, 1] without ImageNet normalization,
-        # cropped face 224x224. Input here is FFHQ/ArcFace restored [-1,1].
+        # Official SMIRK demo: RGB [0, 1] without ImageNet normalization, cropped face 224x224.
         images = (images.float() + 1.0) * 0.5
-        return F.interpolate(images, size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
+        if images.shape[-2:] != (224, 224):
+            images = F.interpolate(images, size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
+        return images
 
     @torch.no_grad()
     def encode_reference(self, reference: Tensor) -> dict[str, Tensor]:
@@ -96,7 +95,7 @@ class SMIRKMotionLoss(nn.Module):
         # Invalid target rows were replaced by zeros; explicitly zero their loss.
         # Dividing by valid count preserves the per-valid-sample scale, while
         # an occluded sample contributes proportionally less gradient.
-        return (per_sample * weights).sum() / weights.new_tensor(1).maximum(valid.sum().to(weights.dtype))
+        return (per_sample * weights).sum() / valid.sum().to(weights.dtype).clamp_min(1.0)
 
     def forward_components(
         self,

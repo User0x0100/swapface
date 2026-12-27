@@ -51,8 +51,8 @@ class MinibatchStdLayer(nn.Module):
 class FIRDownBlock(nn.Module):
     def __init__(self, in_ch: int, out_ch: int) -> None:
         super().__init__()
-        self.shortcut_filter = DownFIRDn2d(conv_kernel_size=1)
-        self.shortcut_conv = nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=2, bias=False)
+        self.shortcut_filter = DownFIRDn2d(conv_kernel_size=1, decimate=True)
+        self.shortcut_conv = nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=1, bias=False)
 
         self.conv0 = nn.Conv2d(in_ch, in_ch, kernel_size=3, padding=1)
         self.residual_filter = DownFIRDn2d(conv_kernel_size=3)
@@ -88,7 +88,13 @@ class FIRMinibatchStdDiscriminator(nn.Module):
         if minibatch_std_group_size <= 0:
             raise ValueError("minibatch_std_group_size 必须为正数")
 
-        self.network_cfg = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
+        self.network_cfg = {
+            "img_resolution": img_resolution,
+            "img_channels": img_channels,
+            "base_ch": base_ch,
+            "max_ch": max_ch,
+            "minibatch_std_group_size": minibatch_std_group_size,
+        }
 
         num_down = int(math.log2(img_resolution)) - 2
         channels = _channel_schedule(base_ch, max_ch, num_down)
@@ -223,50 +229,6 @@ class InstanceNormResidualDiscriminator(nn.Module):
 
 
 if __name__ == "__main__":
-    import argparse
-    import tomllib
-    from pathlib import Path
+    from tools.profile_model import main
 
-    from fvcore.nn import FlopCountAnalysis
-    from torchinfo import summary
-
-    from models.discriminator import build_discriminator
-    from swapface.config import _normalize_discriminator
-
-    parser = argparse.ArgumentParser(description="统计单阶段 Discriminator 的参数量与推理计算量")
-    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[2] / "experiments/train.toml")
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    args = parser.parse_args()
-    if args.batch_size < 1:
-        parser.error("--batch-size must be positive")
-
-    with args.config.open("rb") as file:
-        network_cfg = _normalize_discriminator({"discriminator": tomllib.load(file)["discriminator"]})
-    device_name = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
-    device = torch.device(device_name)
-    model = build_discriminator(network_cfg).to(device).eval()
-    images = torch.randn(args.batch_size, 3, network_cfg["img_resolution"], network_cfg["img_resolution"], device=device)
-
-    summary(
-        model,
-        input_data=(images,),
-        depth=3,
-        col_names=("input_size", "output_size", "num_params", "kernel_size", "mult_adds"),
-        row_settings=("var_names",),
-    )
-    with torch.inference_mode():
-        output = model(images)
-    print(f"output: {tuple(output.shape)}")
-    print("NetWork_Info:")
-    for key, value in network_cfg.items():
-        print(f"  {key:30}: {value}")
-
-    flops = FlopCountAnalysis(model, (images,))
-    flops.unsupported_ops_warnings(False)
-    macs = flops.total()
-    print(f"\n模型总MACs（fvcore 可统计算子）: {macs / 1e9:.4f} GMACs")
-    print(f"约合FLOPs（按 1 MAC = 2 FLOPs）: {2 * macs / 1e9:.4f} GFLOPs")
-    unsupported = flops.unsupported_ops()
-    if unsupported:
-        print(f"未计入算子: {', '.join(sorted(unsupported))}")
+    main(default_target="discriminator")

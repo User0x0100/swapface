@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +16,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
+
+if not __package__:
+    # 直接执行脚本时也能导入项目内的 tools 和 misc。
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools._common import exclusive_file_lock
+
+_PERMANENT_HTTP_ERRORS = frozenset({401, 403, 404, 410})
 
 HF_ENDPOINTS = {
     "direct": "https://huggingface.co",
@@ -210,18 +217,9 @@ def artifact_url(artifact: Artifact, endpoint: str) -> str:
 @contextmanager
 def download_lock(destination: Path):
     resolved = destination.resolve()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
     lock_path = resolved.parent / f".{resolved.name}.download.lock"
-
-    with lock_path.open("a+") as lock_file:
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise RuntimeError(f"artifact is already being downloaded: {resolved}") from error
-        try:
-            yield lock_file.fileno()
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with exclusive_file_lock(lock_path, f"artifact is already being downloaded: {resolved}") as lock_fd:
+        yield lock_fd
 
 
 def _chunk_ranges(size: int, chunk_size: int) -> list[tuple[int, int, int]]:
@@ -440,6 +438,10 @@ def _download_chunk(
         if valid_response and new_size == expected:
             return
 
+        if status in _PERMANENT_HTTP_ERRORS:
+            message = stderr.decode(errors="replace").strip()
+            raise RuntimeError(f"range {start}-{end} failed with permanent HTTP {status}: {message}".strip())
+
         failures += 1
         if retries > 0 and failures >= retries:
             message = stderr.decode(errors="replace").strip()
@@ -479,11 +481,8 @@ def _parts_size(part_dir: Path) -> int:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as file:
-        while chunk := file.read(16 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def _assemble(

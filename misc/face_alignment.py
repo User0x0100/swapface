@@ -194,6 +194,17 @@ def compute_similarity_transform(src_points: Tensor, dst_points: Tensor) -> Tens
     Returns:
         affine: [B, 2, 3] 仿射变换矩阵，形式为 [sR | t]
     """
+    # bmm 在 autocast 下可能生成 BF16，后续 det/SVD 需要至少 FP32。
+    with torch.amp.autocast(device_type=src_points.device.type, enabled=False):
+        dtype = _geometry_dtype(src_points, dst_points)
+        return _fit_similarity(src_points.to(dtype), dst_points.to(dtype))
+
+
+def _geometry_dtype(*tensors: Tensor) -> torch.dtype:
+    return torch.float64 if any(t.dtype == torch.float64 for t in tensors) else torch.float32
+
+
+def _fit_similarity(src_points: Tensor, dst_points: Tensor) -> Tensor:
     p_c = src_points.mean(dim=1, keepdim=True)
     q_c = dst_points.mean(dim=1, keepdim=True)
     p_prime = src_points - p_c
@@ -205,7 +216,7 @@ def compute_similarity_transform(src_points: Tensor, dst_points: Tensor) -> Tens
     V = Vh.transpose(-2, -1)
 
     det = torch.det(torch.bmm(V, U.transpose(-2, -1)))
-    sign = det.sign()
+    sign = torch.where(det < 0, -1.0, 1.0).to(det.dtype)
 
     V_corrected = V.clone()
     V_corrected[..., -1] *= sign.unsqueeze(-1)
@@ -213,7 +224,7 @@ def compute_similarity_transform(src_points: Tensor, dst_points: Tensor) -> Tens
     S_corrected[:, -1] *= sign
     R = torch.bmm(V_corrected, U.transpose(-2, -1))
 
-    sigma_p = p_prime.pow(2).sum(dim=[1, 2])
+    sigma_p = p_prime.pow(2).sum(dim=[1, 2]).clamp_min(1e-12)
     s = S_corrected.sum(dim=1) / sigma_p
 
     Rp_c = torch.bmm(R, p_c.transpose(1, 2)).squeeze(2)
@@ -257,23 +268,15 @@ def affine_to_grid_theta(
         offset_out_x, offset_out_y = W_out / 2.0 - 0.5, H_out / 2.0 - 0.5
 
     # 获取 src->dst 变换的逆 (dst->src)
-    # src_to_dst_affine: [[a, b, tx], [c, d, ty]]
-    # 计算2x2部分的逆
-    a, b = src_to_dst_affine[:, 0, 0], src_to_dst_affine[:, 0, 1]
-    c, d = src_to_dst_affine[:, 1, 0], src_to_dst_affine[:, 1, 1]
-    tx, ty = src_to_dst_affine[:, 0, 2], src_to_dst_affine[:, 1, 2]
-
-    det = a * d - b * c
-    inv_a = d / det
-    inv_b = -b / det
-    inv_c = -c / det
-    inv_d = a / det
-    inv_tx = -(inv_a * tx + inv_b * ty)
-    inv_ty = -(inv_c * tx + inv_d * ty)
+    if dtype in (torch.float16, torch.bfloat16):
+        src_to_dst_affine = src_to_dst_affine.float()
+    inv_affine = invert_grid_theta(src_to_dst_affine)
+    inv_a, inv_b, inv_tx = inv_affine[:, 0, 0], inv_affine[:, 0, 1], inv_affine[:, 0, 2]
+    inv_c, inv_d, inv_ty = inv_affine[:, 1, 0], inv_affine[:, 1, 1], inv_affine[:, 1, 2]
 
     # 构建最终的theta矩阵
     # theta = scale_in * inv_affine * scale_out
-    theta = torch.zeros(B, 2, 3, device=device, dtype=dtype)
+    theta = torch.zeros(B, 2, 3, device=device, dtype=inv_affine.dtype)
 
     theta[:, 0, 0] = scale_in_x * (inv_a * scale_out_x)
     theta[:, 0, 1] = scale_in_x * (inv_b * scale_out_y)
@@ -283,7 +286,7 @@ def affine_to_grid_theta(
     theta[:, 1, 1] = scale_in_y * (inv_d * scale_out_y)
     theta[:, 1, 2] = scale_in_y * (inv_c * offset_out_x + inv_d * offset_out_y + inv_ty) + offset_in_y
 
-    return theta
+    return _cast_transform(theta, dtype)
 
 
 def make_alignment_grid_theta(
@@ -302,13 +305,20 @@ def make_alignment_grid_theta(
     if source_landmarks.shape[1] != alignment_template.shape[0]:
         raise ValueError("source_landmarks and alignment_template must contain the same number of landmarks")
     if source_landmarks.shape[0] == 0:
-        return source_landmarks.new_empty((0, 2, 3))
+        return source_landmarks.new_empty((0, 2, 3), dtype=_geometry_dtype(source_landmarks, alignment_template))
 
     src_to_dst_affine = compute_similarity_transform(
         source_landmarks,
         alignment_template.unsqueeze(0).expand(source_landmarks.shape[0], -1, -1),
     )
     return affine_to_grid_theta(src_to_dst_affine, input_hw, output_size, align_corners=False)
+
+
+def _cast_transform(matrix: Tensor, dtype: torch.dtype) -> Tensor:
+    if dtype == torch.float16:
+        limit = torch.finfo(dtype).max
+        matrix = matrix.clamp(-limit, limit)
+    return matrix.to(dtype)
 
 
 def invert_grid_theta(theta: Tensor) -> Tensor:
@@ -321,27 +331,32 @@ def invert_grid_theta(theta: Tensor) -> Tensor:
     Returns:
         inv_theta: [B, 2, 3] 逆变换矩阵
     """
+    dtype = theta.dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        theta = theta.float()
     # 提取2x2线性部分和平移部分
     A = theta[..., :2, :2]  # [B, 2, 2]
     t = theta[..., :2, 2]  # [B, 2]
 
-    # 计算2x2矩阵的逆
+    # 计算2x2矩阵的逆（对奇异矩阵做防零保护）
     det = A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]  # [B]
+    safe_det = torch.where(det.abs() < 1e-12, torch.where(det < 0, -1e-12, 1e-12).to(det.dtype), det)
 
     # 构建逆矩阵
     inv_A = torch.zeros_like(A)
-    inv_A[..., 0, 0] = A[..., 1, 1] / det
-    inv_A[..., 0, 1] = -A[..., 0, 1] / det
-    inv_A[..., 1, 0] = -A[..., 1, 0] / det
-    inv_A[..., 1, 1] = A[..., 0, 0] / det
+    inv_A[..., 0, 0] = A[..., 1, 1] / safe_det
+    inv_A[..., 0, 1] = -A[..., 0, 1] / safe_det
+    inv_A[..., 1, 0] = -A[..., 1, 0] / safe_det
+    inv_A[..., 1, 1] = A[..., 0, 0] / safe_det
 
     # 计算逆平移：-A^(-1) * t
-    inv_t = -torch.matmul(inv_A, t.unsqueeze(-1)).squeeze(-1)  # [B, 2]
+    # 逐元素计算，避免 autocast 将像素平移量降精度。
+    inv_t = -(inv_A * t.unsqueeze(-2)).sum(dim=-1)
 
     # 组合成逆变换矩阵
     inv_theta = torch.cat([inv_A, inv_t.unsqueeze(-1)], dim=-1)  # [B, 2, 3]
 
-    return inv_theta
+    return _cast_transform(inv_theta, dtype)
 
 
 def align_faces(
@@ -361,8 +376,8 @@ def align_faces(
         output_size: 对齐后输出图片的尺寸
 
     返回:
-        aligned_faces: 对齐后的人脸图片列表，每个元素形状为[face_count, C, H, W]
-        grid_theta: 对应的仿射变换矩阵列表，每个元素形状为[N, 2, 3]
+        aligned_faces: [N, C, H, W] 浮点人脸。uint8 原图采样后归一化到 [-1, 1]，浮点原图保留输入值域。
+        grid_theta: 对应的仿射变换矩阵 [N, 2, 3]
 
     异常:
         TypeError:
@@ -390,32 +405,121 @@ def align_faces(
     if sum(segment_lengths) != source_landmarks.shape[0]:
         raise ValueError("sum(segment_lengths) must match source_landmarks.shape[0]")
 
+    def sample_batch(batch: Tensor, points: Tensor) -> tuple[Tensor, Tensor]:
+        theta = make_alignment_grid_theta(points, alignment_template, batch.shape[-2:], output_size)
+        with torch.amp.autocast(device_type=batch.device.type, enabled=False):
+            dtype = _geometry_dtype(batch, theta)
+            is_uint8 = batch.dtype == torch.uint8
+            # 先转换原图再广播，避免为每张脸复制整帧。
+            batch = batch.to(dtype).expand(theta.size(0), -1, -1, -1)
+            theta = theta.to(dtype)
+            grid = F.affine_grid(theta, (batch.size(0), batch.size(1), output_size, output_size), align_corners=False)
+            faces = F.grid_sample(batch, grid, align_corners=False, mode="bilinear")
+            if is_uint8:
+                # 采样后再归一化，使图像外的零填充对应黑色。
+                faces.div_(127.5).sub_(1.0)
+            return faces, theta
+
+    # FairFace 等每张图恰有一张脸的批次只需一次变换和采样。
+    if isinstance(images, Tensor) and all(count == 1 for count in segment_lengths):
+        return sample_batch(images, source_landmarks)
+
     aligned_batches: list[Tensor] = []
     grid_theta_batches: list[Tensor] = []
-    for src_point, image in zip(torch.split(source_landmarks, segment_lengths), images):
+    for src_point, image in zip(torch.split(source_landmarks, segment_lengths), images, strict=True):
         face_count = src_point.size(0)
         if face_count == 0:
             continue
 
-        C, H, W = image.shape
-        image = image.unsqueeze(0).expand(face_count, -1, -1, -1)
-
-        grid_theta = make_alignment_grid_theta(src_point, alignment_template, (H, W), output_size)
-
-        grid = F.affine_grid(grid_theta, [face_count, C, output_size, output_size], align_corners=False)
-        faces = F.grid_sample(image, grid, align_corners=False, mode="bilinear")
-
+        faces, grid_theta = sample_batch(image.unsqueeze(0), src_point)
         aligned_batches.append(faces)
         grid_theta_batches.append(grid_theta)
 
     if not aligned_batches:
         first_image = images[0]
+        dtype = _geometry_dtype(first_image, source_landmarks, alignment_template)
         return (
-            first_image.new_empty((0, first_image.shape[0], output_size, output_size)),
-            source_landmarks.new_empty((0, 2, 3)),
+            first_image.new_empty((0, first_image.shape[0], output_size, output_size), dtype=dtype),
+            source_landmarks.new_empty((0, 2, 3), dtype=dtype),
         )
 
     return torch.cat(aligned_batches, dim=0), torch.cat(grid_theta_batches, dim=0)
+
+
+def _compute_roi_boxes(
+    face_thetas: Tensor,
+    height: int,
+    width: int,
+    face_height: int,
+    face_width: int,
+) -> list[list[int]]:
+    """批量将对齐人脸四角映射到原图像素包围盒（先在浮点域钳位再转 int32，避免溢出）。"""
+    if face_thetas.size(0) == 0:
+        return []
+    pad_x = 1.0 + 4.0 / face_width
+    pad_y = 1.0 + 4.0 / face_height
+    corners = face_thetas.new_tensor([[-pad_x, -pad_y], [-pad_x, pad_y], [pad_x, -pad_y], [pad_x, pad_y]])
+    coords = torch.matmul(corners, face_thetas[:, :, :2].transpose(1, 2)) + face_thetas[:, None, :, 2]
+    coords = (coords + 1.0) * coords.new_tensor([width / 2, height / 2]) - 0.5
+    lo_f = coords.amin(dim=1).floor()
+    hi_f = (coords.amax(dim=1) + 2.0).ceil()
+    bounds = coords.new_tensor([float(width), float(height)])
+    zeros = coords.new_zeros(2)
+    lo = torch.nan_to_num(lo_f, nan=0.0, neginf=0.0, posinf=float(max(width, height))).clamp(zeros, bounds).to(torch.int32)
+    hi = torch.nan_to_num(hi_f, nan=0.0, neginf=0.0, posinf=float(max(width, height))).clamp(zeros, bounds).to(torch.int32)
+    return torch.cat((lo, hi), dim=1).cpu().tolist()
+
+
+def _restore_roi_on_image(
+    target_image: Tensor,
+    faces: Tensor,
+    face_thetas: Tensor,
+    face_inverses: Tensor,
+    *,
+    is_uint8: bool = False,
+    precomputed_boxes: list[list[int]] | None = None,
+) -> None:
+    """将单帧上的多张对齐人脸按 ROI 并集反向贴回 target_image（原地修改目标副本）。"""
+    if faces.size(0) == 0:
+        return
+    _, height, width = target_image.shape
+    boxes = (
+        precomputed_boxes
+        if precomputed_boxes is not None
+        else _compute_roi_boxes(face_thetas, height, width, faces.shape[-2], faces.shape[-1])
+    )
+
+    regions = [(i, x0, y0, x1, y1) for i, (x0, y0, x1, y1) in enumerate(boxes) if x1 > x0 and y1 > y0]
+    if not regions:
+        return
+
+    ux0, uy0 = min(v[1] for v in regions), min(v[2] for v in regions)
+    ux1, uy1 = max(v[3] for v in regions), max(v[4] for v in regions)
+    total = faces.new_zeros((faces.shape[1], uy1 - uy0, ux1 - ux0))
+    weights = faces.new_zeros((1, uy1 - uy0, ux1 - ux0))
+    for face_index, x0, y0, x1, y1 in regions:
+        roi_w, roi_h = x1 - x0, y1 - y0
+        inverse = face_inverses[face_index]
+        sx, sy = roi_w / width, roi_h / height
+        tx, ty = (2 * x0 + roi_w) / width - 1, (2 * y0 + roi_h) / height - 1
+        roi_theta = torch.stack(
+            (inverse[:, 0] * sx, inverse[:, 1] * sy, inverse[:, 0] * tx + inverse[:, 1] * ty + inverse[:, 2]),
+            dim=1,
+        ).unsqueeze(0)
+        grid = F.affine_grid(roi_theta, (1, faces.shape[1], roi_h, roi_w), align_corners=False)
+        face = faces[face_index : face_index + 1]
+        sampled = F.grid_sample(face, grid, mode="bicubic", padding_mode="zeros", align_corners=False)
+        # 权重和人脸使用相同插值核，确保零填充边界的归一化保持恒定颜色。
+        mask = F.grid_sample(torch.ones_like(face[:, :1]), grid, mode="bicubic", padding_mode="zeros", align_corners=False)
+        ys, xs = slice(y0 - uy0, y1 - uy0), slice(x0 - ux0, x1 - ux0)
+        total[:, ys, xs].add_(sampled[0])
+        weights[:, ys, xs].add_(mask[0])
+
+    roi = target_image[:, uy0:uy1, ux0:ux1]
+    restored = total / weights.clamp(min=1e-6)
+    if is_uint8:
+        restored = restored.add_(1.0).mul_(127.5).clamp_(0, 255).round_()
+    roi.copy_(torch.where(weights > 0.5, restored.to(roi.dtype), roi))
 
 
 @overload
@@ -424,6 +528,8 @@ def restore_faces_to_original(
     aligned_faces: Tensor,
     grid_theta: Tensor,
     segment_lengths: list[int],
+    *,
+    inplace: bool = False,
 ) -> Tensor: ...
 
 
@@ -433,6 +539,8 @@ def restore_faces_to_original(
     aligned_faces: Tensor,
     grid_theta: Tensor,
     segment_lengths: list[int],
+    *,
+    inplace: bool = False,
 ) -> list[Tensor]: ...
 
 
@@ -441,53 +549,53 @@ def restore_faces_to_original(
     aligned_faces: Tensor,
     grid_theta: Tensor,
     segment_lengths: list[int],
+    *,
+    inplace: bool = False,
 ) -> Tensor | list[Tensor]:
+    """将对齐人脸按 ROI 并集反向贴回原图，默认保留原图。
 
+    uint8 原图对应 [-1, 1] 浮点人脸，浮点原图对应相同值域的人脸。
+    """
     image_count = original_images.shape[0] if isinstance(original_images, Tensor) else len(original_images)
     if len(segment_lengths) != image_count:
         raise ValueError(f"segment_lengths length ({len(segment_lengths)}) must match image count ({image_count})")
     if sum(segment_lengths) != aligned_faces.shape[0] or aligned_faces.shape[0] != grid_theta.shape[0]:
         raise ValueError("segment_lengths, aligned_faces, and grid_theta face counts must match")
 
-    result: list[Tensor] = []
-    for theta, original_image, face in zip(
-        torch.split(grid_theta, segment_lengths),
-        original_images,
-        torch.split(aligned_faces, segment_lengths),
-    ):
-        face_count = theta.size(0)
-        if face_count == 0:
-            result.append(original_image)
-            continue
+    # 生成器输出与对齐矩阵可能使用不同精度，反向采样需要统一类型。
+    with torch.amp.autocast(device_type=aligned_faces.device.type, enabled=False):
+        dtype = _geometry_dtype(aligned_faces, grid_theta)
+        aligned_faces = aligned_faces.to(dtype)
+        grid_theta = grid_theta.to(dtype)
+        inverses = invert_grid_theta(grid_theta) if grid_theta.size(0) else grid_theta
+        split_faces = torch.split(aligned_faces, segment_lengths)
+        split_thetas = torch.split(grid_theta, segment_lengths)
+        split_inverses = torch.split(inverses, segment_lengths)
 
-        C, H, W = original_image.shape
-        inverse_theta = invert_grid_theta(theta)
+        if isinstance(original_images, Tensor):
+            output = original_images if inplace else original_images.clone()
+            is_uint8 = output.dtype == torch.uint8
+            # 同分辨率 Tensor batch 一次性批量投影并仅做一次 GPU->CPU 同步。
+            all_boxes = _compute_roi_boxes(grid_theta, output.shape[-2], output.shape[-1], aligned_faces.shape[-2], aligned_faces.shape[-1])
+            offset = 0
+            for index, (count, face_thetas, face_inverses, faces) in enumerate(
+                zip(segment_lengths, split_thetas, split_inverses, split_faces, strict=True),
+            ):
+                frame_boxes = all_boxes[offset : offset + count]
+                offset += count
+                _restore_roi_on_image(
+                    output[index],
+                    faces,
+                    face_thetas,
+                    face_inverses,
+                    is_uint8=is_uint8,
+                    precomputed_boxes=frame_boxes,
+                )
+            return output
 
-        original_image = original_image.unsqueeze(0)
-
-        grid = F.affine_grid(inverse_theta, [face_count, C, H, W], align_corners=False)
-        faces_on_canvas = F.grid_sample(face, grid, padding_mode="zeros", align_corners=False, mode="bicubic")
-
-        # affine_grid is independent of the channel count, so reuse it for masks.
-        sum_faces = faces_on_canvas.sum(dim=0, keepdim=True)
-        ones = torch.ones_like(face[:, :1])
-        masks_on_canvas = F.grid_sample(ones, grid, padding_mode="zeros", align_corners=False, mode="bicubic")
-
-        # 各像素被覆盖的次数（权重图），避免除以零
-        weight = masks_on_canvas.sum(dim=0, keepdim=True).clamp(min=1e-6)  # [1, 1, H, W]
-
-        # 加权平均后的人脸区域
-        avg_faces = sum_faces / weight  # [1, C, H, W]
-
-        # 仅在有人脸覆盖的区域替换原图，其余保留原图像素
-        binary_mask = (weight > 0.5).float()  # [1, 1, H, W]，广播到 C 通道
-        original_image.copy_(avg_faces * binary_mask + original_image * (1.0 - binary_mask))
-
-        # 恢复原图的 batch 维度（squeeze 掉之前 unsqueeze_ 的维度）
-        result.append(original_image.squeeze_(0))
-
-    if isinstance(original_images, Tensor):
-        # 每一帧已通过 copy_ 写回输入，无需再次 stack 一份全分辨率视频。
-        return original_images
-
-    return result
+        result: list[Tensor] = []
+        for image, face_thetas, face_inverses, faces in zip(original_images, split_thetas, split_inverses, split_faces, strict=True):
+            target = image if inplace else image.clone()
+            _restore_roi_on_image(target, faces, face_thetas, face_inverses, is_uint8=target.dtype == torch.uint8)
+            result.append(target)
+        return result

@@ -9,8 +9,9 @@ import torch.nn.functional as F
 from PIL import Image
 from torch import Tensor
 from torch.utils.data import DataLoader, IterableDataset
+from torchvision.transforms.v2.functional import pil_to_tensor
 
-from misc.face_alignment import ffhq_to_arcface_112, make_ffhq_to_arcface_112_grid, make_ffhq_to_arcface_grid
+from misc.face_alignment import make_ffhq_to_arcface_112_grid, make_ffhq_to_arcface_grid
 
 from .dataloader_common import (
     FFHQ_TO_ARCFACE112_ROI,
@@ -18,10 +19,11 @@ from .dataloader_common import (
     ImageDecoderBackend,
     ImagePairSampler,
     ImageSource,
+    TrainingBatch,
     generation_alignment_rois,
     is_identity_geometry,
-    prepare_source_identity_faces,
     read_pair_with_retry,
+    resolve_source_identity_faces,
     source_identity_mode,
     validate_geometry_ranges,
     validate_loader_common_args,
@@ -43,7 +45,7 @@ def _resize_roi(image: Image.Image, output_size: int, roi: tuple[float, float, f
 
 
 def _image_to_tensor(image: Image.Image) -> Tensor:
-    return torch.from_numpy(np.asarray(image, dtype=np.uint8).copy()).permute(2, 0, 1)
+    return pil_to_tensor(image)
 
 
 class _RandomImagePairDataset(IterableDataset[tuple[Tensor, Tensor, bool, bool, Tensor, bool, bool]]):
@@ -263,7 +265,7 @@ class _NativeTrainingDataLoader:
         print(description)
 
     @torch.no_grad()
-    def next(self) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    def next(self) -> TrainingBatch:
         src, dst, same_mask, src_arcface_mask, arcface_faces, src_gpu_align, dst_gpu_align = next(self.iterator)
         src = src.to(device=self.device, dtype=torch.float32, non_blocking=True)
         dst = dst.to(device=self.device, dtype=torch.float32, non_blocking=True)
@@ -316,10 +318,7 @@ class _NativeTrainingDataLoader:
             dst = dst_canonical
         if self.identity_mode != "ffhq":
             arcface_faces = arcface_faces.clamp_(0.0, 255.0).div_(127.5).sub_(1.0)
-        if self.identity_mode == "direct":
-            source_identity_faces = arcface_faces
-        elif self.identity_mode == "ffhq":
-            source_identity_faces = ffhq_to_arcface_112(src, self.source_ffhq_grid)
-        else:
-            source_identity_faces = prepare_source_identity_faces(src, arcface_faces, src_arcface_mask, self.source_ffhq_grid)
-        return src, dst, dst_canonical, theta_restore, same_mask, source_identity_faces
+        source_identity_faces = resolve_source_identity_faces(
+            self.identity_mode, src, arcface_faces, src_arcface_mask, self.source_ffhq_grid,
+        )
+        return TrainingBatch(src, dst, dst_canonical, theta_restore, same_mask, source_identity_faces)

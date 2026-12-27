@@ -5,8 +5,8 @@ import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -14,6 +14,8 @@ from numpy import ndarray
 from torch import Tensor
 
 from misc.face_alignment import FFHQ_TO_ARCFACE_112_AFFINE_512, ffhq_to_arcface_112, ffhq_to_arcface_affine
+
+from .contracts import ImageDecoderBackend  # noqa: F401
 
 
 # (left, top, right, bottom)，相对原始图像尺寸；供 Pillow 和 DALI 共享。
@@ -79,11 +81,36 @@ class LocalImagePool:
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp")
 
 
-class ImageDecoderBackend(Enum):
-    """DALI 图像解码后端配置；ROCm 原生管线固定使用 CPU 解码。"""
+class TrainingBatch(NamedTuple):
+    """单步训练数据批次（支持按属性访问与历史 6 元组解包）。"""
 
-    MIXED = "mixed"
-    CPU = "cpu"
+    src: Tensor
+    dst: Tensor
+    dst_canonical: Tensor
+    theta_restore: Tensor
+    same_mask: Tensor
+    identity_faces: Tensor
+
+
+def resolve_source_identity_faces(
+    identity_mode: str,
+    src: Tensor,
+    arcface_faces: Tensor | None,
+    arcface_mask: Tensor | None,
+    source_ffhq_grid: Tensor | None,
+) -> Tensor:
+    """DALI 与 Native 管线共用的 source identity 112×112 分支汇总。"""
+    if identity_mode == "direct":
+        assert arcface_faces is not None
+        return arcface_faces
+    if identity_mode == "ffhq":
+        assert source_ffhq_grid is not None
+        return ffhq_to_arcface_112(src, source_ffhq_grid)
+    assert arcface_faces is not None and arcface_mask is not None and source_ffhq_grid is not None
+    return prepare_source_identity_faces(src, arcface_faces, arcface_mask, source_ffhq_grid)
+
+
+# ImageDecoderBackend 已统一定义于 swapface.contracts（StrEnum）。
 
 
 def read_pair_with_retry(sampler, rng, read):

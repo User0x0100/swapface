@@ -6,13 +6,15 @@ import math
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import Tensor
 
 from misc.models import ImageInputRange
 from misc.models.l2cs import L2CSNet
 
+from .base import FrozenTeacherLoss
 
-class GazeLoss(nn.Module):
+
+class GazeLoss(FrozenTeacherLoss):
     """约束生成人脸保持参考人脸的 gaze 方向。
 
     参考分支在 ``no_grad`` 下提取 soft target；生成分支保留输入梯度，但 L2CS-Net
@@ -36,9 +38,10 @@ class GazeLoss(nn.Module):
         self.weight = weight
         self.distribution_weight = distribution_weight
         self.confidence_weighted = confidence_weighted
-        self.gaze_model = L2CSNet(input_range=input_range).eval().requires_grad_(False)
+        self.gaze_model = L2CSNet(input_range=input_range)
+        self._freeze_teacher(self.gaze_model)
         bins = torch.arange(L2CSNet.NUM_BINS, dtype=torch.float32).mul(L2CSNet.BIN_WIDTH_DEGREES).add(L2CSNet.ANGLE_OFFSET_DEGREES)
-        self.register_buffer("angle_bins_radians", bins.mul(math.pi / 180.0), persistent=False)
+        self.register_buffer("angle_bins_radians", torch.deg2rad(bins), persistent=False)
         self.eval()
 
     @staticmethod
@@ -57,8 +60,8 @@ class GazeLoss(nn.Module):
     @staticmethod
     def _normalized_confidence(prob0: Tensor, prob1: Tensor) -> Tensor:
         max_entropy = math.log(prob0.shape[1])
-        entropy0 = -(prob0 * prob0.clamp_min(1e-8).log()).sum(dim=1)
-        entropy1 = -(prob1 * prob1.clamp_min(1e-8).log()).sum(dim=1)
+        entropy0 = torch.special.entr(prob0).sum(dim=1)
+        entropy1 = torch.special.entr(prob1).sum(dim=1)
         return (1.0 - (entropy0 + entropy1) * (0.5 / max_entropy)).clamp(0.0, 1.0)
 
     def forward(self, generated: Tensor, reference: Tensor) -> Tensor:
@@ -68,29 +71,27 @@ class GazeLoss(nn.Module):
 
         with torch.no_grad():
             target_logits0, target_logits1 = self.gaze_model(reference)
-            target_prob0 = F.softmax(target_logits0.float(), dim=1)
-            target_prob1 = F.softmax(target_logits1.float(), dim=1)
+            target_log_prob0 = F.log_softmax(target_logits0.float(), dim=1)
+            target_log_prob1 = F.log_softmax(target_logits1.float(), dim=1)
+            target_prob0 = target_log_prob0.exp()
+            target_prob1 = target_log_prob1.exp()
 
         predicted_logits0, predicted_logits1 = self.gaze_model(generated)
-        predicted_logits0 = predicted_logits0.float()
-        predicted_logits1 = predicted_logits1.float()
-        predicted_prob0 = F.softmax(predicted_logits0, dim=1)
-        predicted_prob1 = F.softmax(predicted_logits1, dim=1)
+        predicted_log_prob0 = F.log_softmax(predicted_logits0.float(), dim=1)
+        predicted_log_prob1 = F.log_softmax(predicted_logits1.float(), dim=1)
+        predicted_prob0 = predicted_log_prob0.exp()
+        predicted_prob1 = predicted_log_prob1.exp()
 
         angle_bins = self.get_buffer("angle_bins_radians")
-        target_angle0 = (target_prob0 * angle_bins).sum(dim=1)
-        target_angle1 = (target_prob1 * angle_bins).sum(dim=1)
-        predicted_angle0 = (predicted_prob0 * angle_bins).sum(dim=1)
-        predicted_angle1 = (predicted_prob1 * angle_bins).sum(dim=1)
+        target_vector = self._gaze_vector((target_prob0 * angle_bins).sum(dim=1), (target_prob1 * angle_bins).sum(dim=1))
+        predicted_vector = self._gaze_vector((predicted_prob0 * angle_bins).sum(dim=1), (predicted_prob1 * angle_bins).sum(dim=1))
+        loss = 1.0 - F.cosine_similarity(predicted_vector, target_vector, dim=1)
 
-        target_vector = self._gaze_vector(target_angle0, target_angle1)
-        predicted_vector = self._gaze_vector(predicted_angle0, predicted_angle1)
-        direction_loss = 1.0 - F.cosine_similarity(predicted_vector, target_vector, dim=1)
+        if self.distribution_weight > 0.0:
+            kl0 = F.kl_div(predicted_log_prob0, target_log_prob0, reduction="none", log_target=True).sum(dim=1)
+            kl1 = F.kl_div(predicted_log_prob1, target_log_prob1, reduction="none", log_target=True).sum(dim=1)
+            loss = loss + (kl0 + kl1) * self.distribution_weight
 
-        distribution_loss = F.kl_div(F.log_softmax(predicted_logits0, dim=1), target_prob0, reduction="none").sum(dim=1)
-        distribution_loss += F.kl_div(F.log_softmax(predicted_logits1, dim=1), target_prob1, reduction="none").sum(dim=1)
-
-        loss = direction_loss + distribution_loss * self.distribution_weight
         if self.confidence_weighted:
             loss = loss * self._normalized_confidence(target_prob0, target_prob1)
         return loss.mean() * self.weight

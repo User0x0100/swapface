@@ -25,11 +25,17 @@ class WeakFeatureMatchingLoss(nn.Module):
         if max_index >= len(fake_feats):
             raise ValueError(f"WFM feature index={max_index} 超出判别器 feature 数量={len(fake_feats)}")
 
-        loss = fake_feats[0].new_zeros(())
+        loss: Tensor | None = None
         for index, weight in self.layer_weights.items():
             if fake_feats[index].shape != real_feats[index].shape:
                 raise ValueError(
                     f"WFM feature[{index}] shape 不一致：{tuple(fake_feats[index].shape)} != {tuple(real_feats[index].shape)}"
                 )
-            loss = loss + F.l1_loss(fake_feats[index], real_feats[index]) * weight
+            if weight <= 0.0:
+                continue
+            term = F.l1_loss(fake_feats[index], real_feats[index]) * weight
+            loss = term if loss is None else loss + term
+        if loss is None:
+            # 空切片求和保留到生成图的梯度路径，预览时可求出全零梯度。
+            return fake_feats[max_index][:0].sum()
         return loss

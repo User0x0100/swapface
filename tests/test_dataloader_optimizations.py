@@ -89,9 +89,8 @@ def test_identity_modes(tmp_path, backend, mode):
             assert dataset.identity_placeholder.numel() == 0
         if mode == "direct":
             assert inner.source_ffhq_grid is None
-    module = "swapface.dataloader_dali" if backend == "cuda" else "swapface.dataloader_native"
     if mode != "mixed":
-        with patch(module + ".prepare_source_identity_faces", side_effect=AssertionError("unused mixed branch")):
+        with patch("swapface.dataloader_common.prepare_source_identity_faces", side_effect=AssertionError("unused mixed branch")):
             source, _, _, _, _, identity = loader.next()
     else:
         source, _, _, _, _, identity = loader.next()

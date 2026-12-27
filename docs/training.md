@@ -39,13 +39,17 @@
 
 ## Run / Checkpoint
 
-新训练：`uv run python -m swapface.train --config experiments/train.toml [--name NAME]`
+新训练：`uv run python -m swapface.train new --config experiments/train.toml [--name NAME]`
 
-严格恢复：`uv run python -m swapface.train --resume experiments/runs/<run_id> [--strict-precision]`
+严格恢复：`uv run python -m swapface.train resume experiments/runs/<run_id> [--strict-precision] [--compile-mode MODE] [--compile-module true|false]`
 
-派生新 run：`uv run python -m swapface.train --branch-from <model.pth> --config experiments/train.toml [--step N] [--reset-discriminator]`
+派生新 run：`uv run python -m swapface.train branch --from <model.pth> --config experiments/train.toml [--step N] [--reset-discriminator]`
 
-Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=9`（全局格式版本递增，旧 v8 检查点需使用旧版代码推理或显式 Branch）、普通 Generator 与 HQ 继续共用 `TRAINING_SEMANTICS_VERSION=25`；抗混叠采样及 HQ 损失改进不改变检查点协议，满足原有 Resume 校验的检查点可直接恢复并使用新实现。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
+恢复本地检查点：`uv run python -m swapface.train recover experiments/runs/<run_id> --checkpoint <recovery.pth> [--strict-precision] [--compile-mode MODE] [--compile-module true|false]`
+
+`runs/<run_id>/config.toml` 在创建后保持严格不可变；通过 `resume` / `recover` 显式传入的 `--compile-mode`/`--compile-module` 覆盖项持久化记录在 `metadata.json["train_overrides"]` 并同步更新 `config.resolved.json` 与 `prior_config_sha256` 历史。
+
+Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=9`（全局格式版本递增，旧 v8 检查点需使用旧版代码推理或显式 Branch）、普通 Generator 与 HQ 继续共用 `TRAINING_SEMANTICS_VERSION=25`；抗混叠采样、HQ 损失改进及 `UNetDiscriminatorSN` 的 `parametrizations.spectral_norm` 自动键名迁移不改变检查点协议，满足原有 Resume 校验的检查点可直接恢复并使用新实现。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
 
 预览：`python -m swapface.swapper --model <step.pth> --video <video> --identity <image>`；直接运行完整 Generator，不再提供中间分辨率模式。
 
@@ -66,21 +70,21 @@ NVIDIA 最小训练（包含 DALI、SMIRK、VGG、遮挡增强所需的 `segment
 
 ```bash
 uv sync --locked --only-group nvidia-train
-uv run --no-sync python -m swapface.train --config experiments/train.toml
+uv run --no-sync python -m swapface.train new --config experiments/train.toml
 ```
 
 阿里云 PAI-DSW 如果需要**内网镜像**，使用单独的镜像安装入口：
 
 ```bash
 bash scripts/sync-pai.sh
-uv run --no-sync python -m swapface.train --config experiments/train.toml
+uv run --no-sync python -m swapface.train new --config experiments/train.toml
 ```
 
 `sync-pai.sh` 先从同一份 `uv.lock` 导出 NVIDIA 最小训练组的固定版本和 SHA-256 哈希，再将 PyPI 包和 CUDA 12.6 wheel 分别从 PAI 的阿里云内网镜像安装到项目 `.venv`。因此**无需另设 `nvidia-train-aliyun` 依赖组，也不会重新锁定 ROCm 依赖或改写共享 `uv.lock`**。内网镜像须完整包含锁文件要求的相同 wheel，否则安装应失败，而不是静默更换版本或校验哈希。可以通过 `PAI_PYPI_INDEX`、`PAI_CUDA_WHEELS` 覆盖镜像地址；脚本将额外参数透传给 `uv pip sync`（例如 `--dry-run`）。此入口仅用于阿里云 PAI 或能够访问同一内网的环境。
 
 锁定变更后在公共网络执行 `uv lock --check`。切换依赖组用 `uv sync --locked ...`，避免安装时顺便修改锁文件。**`--only-group` 控制安装范围，不会缩小 uv 重新锁定时要解析的所有依赖组**，因此不可将内网专有 URL 放入项目共享 `tool.uv.index`。
 
-`--only-group` 用于避免安装 `[project].dependencies` 中与训练无关的包。当前最小组不含 TensorRT、ONNX Runtime GPU、TorchCodec、xFormers；遮挡增强所需的 `segmentation-models-pytorch` 已包含在最小训练组中，无需另行安装。
+`--only-group` 用于避免安装 `[project].dependencies` 中与训练无关的包。当前最小组不含 TensorRT、ONNX Runtime GPU、TorchCodec、OpenCV；遮挡增强所需的 `segmentation-models-pytorch` 已包含在最小训练组中，无需另行安装。
 
 NVIDIA 完整开发环境：
 
@@ -94,7 +98,7 @@ AMD ROCm 环境：
 uv sync --locked --group rocm
 ```
 
-ROCm 不安装 DALI、TorchCodec、ONNX Runtime GPU、xFormers 或 TensorRT。NVIDIA 与 ROCm 组互斥。运行训练时建议使用 `uv run --no-sync ...`，避免再次同步环境。
+ROCm 不安装 DALI、TorchCodec、ONNX Runtime GPU 或 TensorRT。NVIDIA 与 ROCm 组互斥。运行训练时建议使用 `uv run --no-sync ...`，避免再次同步环境。
 
 ## 训练数据源
 
@@ -133,7 +137,7 @@ layout = "identity"
 adjustment = 0.0
 ```
 
-VGGFace2-HQ 可使用 `tools/download_datasets.py vggface2hq` 下载，并通过 `tools/postprocess_dataset.py --format vggface2hq` 保留身份目录进行处理，完整命令见 [数据集工具](../tools/README.md#vggface2-hq-身份目录后处理)。
+VGGFace2-HQ 可使用 `python -m tools.download_datasets vggface2hq` 下载，并通过 `python -m tools.postprocess_dataset vggface2hq` 保留身份目录进行处理，完整命令见 [数据集工具](../tools/README.md#vggface2-hq-身份目录后处理)。
 
 目录结构固定为根目录/身份目录/图片文件；只扫描两级，忽略根目录图片、非图片文件和空身份目录。只有一张图片的身份仍可参与普通换脸与同图重建。DST 图片必须预先完成 FFHQ 对齐。
 
@@ -160,10 +164,9 @@ DALI 与 native 共用路径采样逻辑，跨视角与同图样本均返回 `sa
 FairFace 可直接作为额外的 source identity 池。项目固定下载 `HuggingFaceM4/FairFace` 的 `0.25` 配置，并将官方 `train` 与 `validation` 三个 Parquet 统一映射为一个本地 identity pool；这里不保留训练/验证语义，因为 FairFace 仅作为 source ID 素材使用。随后通过项目 RetinaFace 5 点检测重新对齐到 ArcFace 112，而不是简单缩放原始图像：
 
 ```bash
-uv run --no-sync python tools/download_datasets.py fairface --root datasets/downloads
-uv run --no-sync python tools/postprocess_dataset.py \
+uv run --no-sync python -m tools.download_datasets fairface --root datasets/downloads
+uv run --no-sync python -m tools.postprocess_dataset fairface \
   datasets/downloads/fairface/*.parquet \
-  --format fairface \
   --output datasets/fairface-arcface112
 ```
 
@@ -212,9 +215,9 @@ experiments/
 
 ## 恢复、派生与状态管理
 
-- `--resume experiments/runs/<run-id>`：继续该 Run 最新正式 checkpoint，并读取冻结的 `config.resolved.json`；必要时验证并修复 `latest`。传入历史 checkpoint 会被拒绝。
-- `--branch-from /path/to/model.pth --config experiments/train.toml`：创建新 Run，只要求来源 Generator 权重能严格加载，不限制文件名、模型配置元数据、损失教师及数据对齐方式；没有训练权重时尝试 EMA/推理权重。判别器权重不兼容则自动重置。
-- 可选 `--step N` 只影响 Branch 的新起始 completed step，不重置权重；`--strict-precision` 仅对 Resume 生效。
+- `resume experiments/runs/<run-id>`：继续该 Run 最新正式 checkpoint，并读取冻结的 `config.resolved.json`；必要时验证并修复 `latest`。传入历史 checkpoint 会被拒绝。
+- `branch --from /path/to/model.pth --config experiments/train.toml`：创建新 Run，只要求来源 Generator 权重能严格加载，不限制文件名、模型配置元数据、损失教师及数据对齐方式；没有训练权重时尝试 EMA/推理权重。判别器权重不兼容则自动重置。
+- 可选 `--step N` 只影响 Branch 的新起始 completed step，不重置权重；`--strict-precision` 可用于 resume 和 recover。
 - 收到一次 Ctrl+C 时请求在完整 step 边界保存并退出；进程故障不会将 partial step 误写为 latest。
 - Run 状态写入 `metadata.json`：`created`、`running`、`interrupted`、`failed` 或 `completed`。
 
@@ -289,7 +292,7 @@ rotation_range_deg = [-40.0, 40.0]
 NatOcc 原始遮挡物若采用独立的图像目录与 PNG 掩码目录，应**离线转换一次**（训练时无需加载遮挡物 Mask 文件）：
 
 ```bash
-uv run --no-sync python tools/prepare_occluders.py \
+uv run --no-sync python -m tools.prepare_occluders \
   --images /path/to/NatOcc/images \
   --masks /path/to/NatOcc/masks \
   --output /path/to/rgba-occluders
@@ -325,7 +328,7 @@ SMIRK 预训练模型由 Hugging Face `Skywork/SkyReels-A1` 仓库的 `extra_mod
 
 ## 独立 HQRefiner（128 → 512）
 
-使用同一个 `python -m swapface.train --config ...` 入口。配置存在 `[hq]` 时仅训练 HQRefiner；没有此段时训练原有 Generator。保留原有换脸 `[generator]` 配置，HQ 训练阶段不使用它来构造换脸模型，而是读取指定检查点所记录的结构。
+使用同一个 `python -m swapface.train new --config ...` 入口。配置存在 `[hq]` 时仅训练 HQRefiner；没有此段时训练原有 Generator。保留原有换脸 `[generator]` 配置，HQ 训练阶段不使用它来构造换脸模型，而是读取指定检查点所记录的结构。
 
 ```toml
 [hq]
@@ -349,9 +352,9 @@ scope = "all"
 
 复用现有训练数据、AMP、torch.compile、EMA、日志、预览与 Run 管理。设 X 为冻结 InSwapper 原始低清输出，Y 为 HQ 高清输出。HQ 的 L1、VGG 先将 Y、X 裁剪到显示值域 [-1,1]，再以 FP32 面积平均下采样后的 D(clamp(Y)) 和 clamp(X) 为比较对象，不使用高清原始目标脸作为重建真值。ID 直接使用原始分辨率的 Y 和 X，分别裁剪到显示值域并以其对应的采样网格执行相同的 ArcFace-112 对齐及几何恢复，再比较身份特征；不先将 Y 下采样到 X 的分辨率，也不使用 SRC identity embedding 直接监督 HQ。ID 阈值和空间梯度门控仍按配置生效（门控在高清输出梯度空间执行）。L1/VGG 始终对全部样本取均值，同身份与跨身份均可，`same_prob` 仅改变采样比例。Gaussian blur 按低清分辨率计算。GAN/R1 仍在高清空间执行；其他可选损失的监督目标不变，采样采用上述抗混叠路径。HQ 预览与梯度热力图使用相同的比较路径，低清参考先裁剪再放大显示。额外的 `hq_range_loss = mean(relu(abs(Y)-1))`（固定系数 1）使越界像素仍有直接回归梯度，训练及热力图一致；没有硬投影，也不修改模型输出或推理结构。VGG 配置在启动时按最深池化层校验实际损失分辨率。低清一致性由损失驱动，并不保证高清高频身份细节完全一致。
 
-`hq.inswapper_checkpoint` 仅存在于 Run 训练配置，不进入 HQRefiner 网络配置、EMA 权重或导出文件。保存的 HQRefiner 可与其他输入尺寸及 RGB/对齐规范一致的 InSwapper 配合，无来源模型版本或哈希绑定。更换训练样本生成器可通过 `--branch-from` 新建 Run，沿用原有 Resume 冻结配置约定。
+`hq.inswapper_checkpoint` 仅存在于 Run 训练配置，不进入 HQRefiner 网络配置、EMA 权重或导出文件。保存的 HQRefiner 可与其他输入尺寸及 RGB/对齐规范一致的 InSwapper 配合，无来源模型版本或哈希绑定。更换训练样本生成器可通过 `branch --from` 新建 Run，沿用原有 Resume 冻结配置约定。
 
-独立导出：
+独立 HQRefiner 默认使用 CPU 导出。可通过 `--device cuda` 或 `--device cuda:0` 指定 GPU。
 
 ```bash
 python -m swapface.export hq-refiner --checkpoint /path/to/hq_checkpoint.pth
@@ -400,9 +403,9 @@ RunLock 不会因为外围 I/O 的关闭超时而提前释放。尚未退出的�
 日志若打印本地恢复 PTH 路径，且原 Run 的 latest 尚未更新，不需要 Branch 或手动编辑 latest.json。存储恢复后使用：
 
 ```bash
-python -m swapface.train --resume /path/to/original/run   --recover-checkpoint /tmp/swapface-recovery-XXXX/step_000010000.pth
+python -m swapface.train recover /path/to/original/run --checkpoint /tmp/swapface-recovery-XXXX/step_000010000.pth
 ```
 
 该操作在原 Run 的锁内验证 checkpoint 版本、run ID、配置哈希历史、完整训练状态以及 step；拒绝回退到已有较新正式检查点，拒绝覆盖同 step 的不同文件。只有 Trainer 实际加载模型、优化器和调度器状态成功后，才按原字节内容原子发布恢复文件并更新 latest，然后继续原 Run。重复执行相同恢复文件是幂等的；来源文件保留，不删除。
 
-普通 `--resume RUN` 也会在 RunLock 内检查已原子发布的正式 checkpoint 文件。如果最新文件存在但 latest 缺失、损坏或滞后，先验证其 Run、配置、step 和完整训练状态，再在 Trainer 成功加载后修复 latest；若最新文件验证失败或指针指向一个缺失的更高 step，则报错，不静默回退。显式指定旧 checkpoint 仍需使用 Branch。检查点后台写入发现同一步正式文件已存在时，内容完全一致则仅修复 latest；内容不同则拒绝覆盖，保留本地恢复快照并停止训练。
+普通 `resume RUN` 也会在 RunLock 内检查已原子发布的正式 checkpoint 文件。如果最新文件存在但 latest 缺失、损坏或滞后，先验证其 Run、配置、step 和完整训练状态，再在 Trainer 成功加载后修复 latest；若最新文件验证失败或指针指向一个缺失的更高 step，则报错，不静默回退。显式指定旧 checkpoint 仍需使用 Branch。检查点后台写入发现同一步正式文件已存在时，内容完全一致则仅修复 latest；内容不同则拒绝覆盖，保留本地恢复快照并停止训练。

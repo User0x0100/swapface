@@ -2,7 +2,12 @@
 
 import copy
 import json
+import stat
+import subprocess
+import sys
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -12,6 +17,7 @@ from swapface.experiment import (
     RUN_CONFIG_FILE,
     RunLock,
     RunPaths,
+    atomic_write_json,
     config_sha256,
     create_run,
     load_metadata,
@@ -70,11 +76,14 @@ def test_run_config_hash_and_canonical_validation(prepared_run):
         _load_run_config(paths)
 
 
-def test_run_ids_are_unique_and_parent_is_recorded(prepared_run):
-    paths, canonical = prepared_run
-    second = create_run(paths.root.parent, paths.config, canonical, name="single-stage", parent={"run_id": paths.root.name})
-    assert second.root != paths.root
-    assert second.root.name.startswith(paths.root.name)
+def test_run_ids_are_unique_and_parent_is_recorded(tmp_path):
+    source = Path(__file__).parents[1] / "experiments/train.toml"
+    canonical = load_train_config(source)
+    with patch("swapface.experiment.datetime") as clock:
+        clock.now.return_value = datetime(2026, 1, 15, 12, 0, 0)
+        paths = create_run(tmp_path, source, canonical, name="single-stage")
+        second = create_run(tmp_path, paths.config, canonical, name="single-stage", parent={"run_id": paths.root.name})
+    assert second.root.name == f"{paths.root.name}-02"
     assert load_metadata(second)["parent"]["run_id"] == paths.root.name
     assert load_resolved_config(second) == canonical
 
@@ -140,32 +149,32 @@ def test_no_implicit_channel_field_and_generator_identity_dimension_stays_config
             resolve_train_config(bad)
 
 
-def test_resume_compile_options_persist_in_both_configs_and_keep_hash_history(prepared_run):
+def test_resume_compile_options_persist_in_metadata_and_keep_config_toml_frozen(prepared_run):
     from swapface.experiment import update_run_train_options
 
     paths, canonical = prepared_run
+    original_toml = paths.config.read_bytes()
     original_hash = config_sha256(canonical)
     changed = copy.deepcopy(canonical)
     changed['train'].update(compile_mode='reduce-overhead', compile_module=False)
     update_run_train_options(paths, changed, {'compile_mode': 'reduce-overhead', 'compile_module': False})
 
+    assert paths.config.read_bytes() == original_toml
     assert load_resolved_config(paths) == changed
-    assert load_train_config(paths.config) == changed
     assert load_metadata(paths)['prior_config_sha256'] == [original_hash]
     assert load_metadata(paths)['config_sha256'] == config_sha256(changed)
-    assert 'compile_mode = "reduce-overhead"' in paths.config.read_text()
-    assert 'compile_module = false' in paths.config.read_text()
+    assert load_metadata(paths)['train_overrides'] == {'compile_mode': 'reduce-overhead', 'compile_module': False}
 
     newer = copy.deepcopy(changed)
     newer['train']['compile_mode'] = 'default'
     update_run_train_options(paths, newer, {'compile_mode': 'default'})
-    assert load_train_config(paths.config) == newer
+    assert paths.config.read_bytes() == original_toml
     assert load_metadata(paths)['prior_config_sha256'] == [original_hash, config_sha256(changed)]
+    assert load_metadata(paths)['train_overrides'] == {'compile_mode': 'default', 'compile_module': False}
     assert load_resolved_config(paths) == newer
 
 
 def test_resume_compile_override_cli_persists_only_after_trainer_load(prepared_run, monkeypatch):
-    import sys
     import swapface.train as training
 
     paths, original = prepared_run
@@ -190,17 +199,17 @@ def test_resume_compile_override_cli_persists_only_after_trainer_load(prepared_r
 
     monkeypatch.setattr(training, '_configure_training_runtime', lambda: None)
     monkeypatch.setattr(training, 'Trainer', FakeTrainer)
-    monkeypatch.setattr(sys, 'argv', ['swapface.train', '--resume', str(paths.root),
+    monkeypatch.setattr(sys, 'argv', ['swapface.train', 'resume', str(paths.root),
                                     '--compile-mode', 'default', '--compile-module', 'false'])
     training.main()
     assert calls[-1][0]['compile_mode'] == 'default'
     assert calls[-1][0]['compile_module'] is False
     assert calls[-1][1] == load_metadata(paths)['config_sha256']
-    assert load_train_config(paths.config) == load_resolved_config(paths)
+    assert load_metadata(paths)['train_overrides'] == {'compile_mode': 'default', 'compile_module': False}
     assert original_hash in load_metadata(paths)['prior_config_sha256']
 
     # A later resume without overrides must still accept a checkpoint with the original hash.
-    monkeypatch.setattr(sys, 'argv', ['swapface.train', '--resume', str(paths.root)])
+    monkeypatch.setattr(sys, 'argv', ['swapface.train', 'resume', str(paths.root)])
     training.main()
     assert calls[-1][0]['compile_mode'] == 'default'
     assert calls[-1][0]['compile_module'] is False
@@ -212,7 +221,7 @@ def test_resume_compile_override_cli_persists_only_after_trainer_load(prepared_r
 
     monkeypatch.setattr(training, 'Trainer', FailedTrainer)
     before = (paths.config.read_bytes(), paths.resolved_config.read_bytes(), load_metadata(paths)['config_sha256'])
-    monkeypatch.setattr(sys, 'argv', ['swapface.train', '--resume', str(paths.root), '--compile-mode', 'max-autotune'])
+    monkeypatch.setattr(sys, 'argv', ['swapface.train', 'resume', str(paths.root), '--compile-mode', 'max-autotune'])
     with pytest.raises(ValueError, match='invalid checkpoint'):
         training.main()
     after = (paths.config.read_bytes(), paths.resolved_config.read_bytes(), load_metadata(paths)['config_sha256'])
@@ -220,12 +229,11 @@ def test_resume_compile_override_cli_persists_only_after_trainer_load(prepared_r
 
 
 @pytest.mark.parametrize('args', [
-    ['--compile-module', 'true'],
-    ['--compile-mode', 'default'],
-    ['--branch-from', 'anything.pth', '--config', 'anything.toml', '--compile-module', 'false'],
+    ['new', '--compile-module', 'true'],
+    ['new', '--compile-mode', 'default'],
+    ['branch', '--from', 'anything.pth', '--config', 'anything.toml', '--compile-module', 'false'],
 ])
 def test_compile_overrides_rejected_outside_resume(monkeypatch, capsys, args):
-    import sys
     import swapface.train as training
 
     monkeypatch.setattr(training, '_configure_training_runtime', lambda: None)
@@ -233,11 +241,12 @@ def test_compile_overrides_rejected_outside_resume(monkeypatch, capsys, args):
     with pytest.raises(SystemExit) as exc:
         training.main()
     assert exc.value.code == 2
-    assert '--compile-mode/--compile-module only apply to resume' in capsys.readouterr().err
+    assert 'unrecognized arguments' in capsys.readouterr().err
 
 
 def recovery_payload(paths, resolved, step=20):
     import torch
+
     from swapface.contracts import CHECKPOINT_VERSION
     from swapface.train import TRAINING_SEMANTICS_VERSION
 
@@ -256,8 +265,8 @@ def recovery_payload(paths, resolved, step=20):
 
 
 def test_recovery_cli_publishes_only_after_resume_validation(prepared_run, monkeypatch, tmp_path):
-    import sys
     import torch
+
     import swapface.train as training
     from swapface.experiment import read_json
 
@@ -268,7 +277,7 @@ def test_recovery_cli_publishes_only_after_resume_validation(prepared_run, monke
     old = paths.checkpoints / "step_000000010.pth"
     old.write_bytes(b"old checkpoint")
     write_latest(paths, old)
-    args = ["swapface.train", "--resume", str(paths.root), "--recover-checkpoint", str(recovery)]
+    args = ["swapface.train", "recover", str(paths.root), "--checkpoint", str(recovery)]
     monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
 
@@ -310,8 +319,9 @@ def test_recovery_cli_publishes_only_after_resume_validation(prepared_run, monke
 @pytest.mark.parametrize("case", ["bad_id", "bad_hash", "old", "missing_state", "conflict"])
 def test_recovery_rejects_invalid_or_older_checkpoint(prepared_run, tmp_path, case):
     import torch
-    from swapface.train import _prepare_recovery_checkpoint
+
     from swapface.experiment import read_json
+    from swapface.train import _prepare_recovery_checkpoint
 
     paths, resolved = prepared_run
     old = paths.checkpoints / "step_000000010.pth"
@@ -336,6 +346,7 @@ def test_recovery_rejects_invalid_or_older_checkpoint(prepared_run, tmp_path, ca
 
 def test_recover_initial_checkpoint_and_reject_tampered_source(prepared_run, tmp_path):
     import torch
+
     from swapface.train import _prepare_recovery_checkpoint, _publish_recovery_checkpoint
 
     paths, resolved = prepared_run
@@ -358,8 +369,8 @@ def test_recover_initial_checkpoint_and_reject_tampered_source(prepared_run, tmp
 
 @pytest.mark.parametrize("pointer", ["stale", "missing", "invalid"])
 def test_normal_resume_repairs_latest_only_after_validation(prepared_run, monkeypatch, pointer):
-    import sys
     import torch
+
     import swapface.train as training
     from swapface.experiment import read_json
 
@@ -387,7 +398,7 @@ def test_normal_resume_repairs_latest_only_after_validation(prepared_run, monkey
             raise ValueError("invalid training state")
 
     monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
-    monkeypatch.setattr(sys, "argv", ["swapface.train", "--resume", str(paths.root)])
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "resume", str(paths.root)])
     monkeypatch.setattr(training, "Trainer", FailedTrainer)
     with pytest.raises(ValueError, match="invalid training state"):
         training.main()
@@ -413,8 +424,8 @@ def test_normal_resume_repairs_latest_only_after_validation(prepared_run, monkey
 
 @pytest.mark.parametrize("case", ["wrong_step", "foreign_run", "missing_state"])
 def test_normal_resume_rejects_invalid_newer_checkpoint(prepared_run, monkeypatch, case):
-    import sys
     import torch
+
     import swapface.train as training
     from swapface.experiment import read_json
 
@@ -432,9 +443,112 @@ def test_normal_resume_rejects_invalid_newer_checkpoint(prepared_run, monkeypatc
         del payload["training_state"]["optim_d"]
     torch.save(payload, new)
     monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
-    monkeypatch.setattr(sys, "argv", ["swapface.train", "--resume", str(paths.root)])
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "resume", str(paths.root)])
     monkeypatch.setattr(training, "Trainer", lambda *a, **k: pytest.fail("invalid checkpoint reached Trainer"))
     with pytest.raises(ValueError):
         training.main()
     assert read_json(paths.latest)["checkpoint"] == old.name
     assert new.exists()
+
+
+def test_failed_override_rolls_back_and_skips_exit_checkpoint(prepared_run, monkeypatch):
+    import swapface.train as training
+
+    paths, original = prepared_run
+    checkpoint = paths.checkpoints / "step_000000010.pth"
+    checkpoint.write_bytes(b"test-checkpoint")
+    write_latest(paths, checkpoint)
+    value = str(not original["train"]["compile_module"]).lower()
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "resume", str(paths.root), "--compile-module", value])
+    with (
+        patch.object(training, "_configure_training_runtime"),
+        patch.object(training, "Trainer"),
+        patch.object(training, "_save_exit_checkpoint") as save_exit,
+        patch("swapface.experiment.update_metadata", side_effect=OSError("metadata unavailable")),
+        pytest.raises(OSError, match="metadata unavailable"),
+    ):
+        training.main()
+    save_exit.assert_not_called()
+    assert load_resolved_config(paths) == original
+    assert "train_overrides" not in load_metadata(paths)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_resume_recovers_interrupted_config_transaction(prepared_run, committed):
+    from swapface import experiment
+
+    paths, original = prepared_run
+    changed = copy.deepcopy(original)
+    updates = {"compile_module": not original["train"]["compile_module"]}
+    changed["train"].update(updates)
+
+    paths.resolved_config.chmod(0o600)
+
+    def interrupt(*args, **kwargs):
+        if committed:
+            update_metadata(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with (
+        patch.object(experiment, "update_metadata", side_effect=interrupt),
+        patch.object(experiment, "_recover_config_update"),  # Simulate process death before cleanup.
+        pytest.raises(KeyboardInterrupt),
+    ):
+        experiment.update_run_train_options(paths, changed, updates)
+    journal = paths.root / ".config.rollback.json"
+    assert stat.S_IMODE(journal.stat().st_mode) == 0o600
+    with RunLock(paths):
+        assert stat.S_IMODE(paths.resolved_config.stat().st_mode) == 0o600
+        assert load_resolved_config(paths) == (changed if committed else original)
+        assert load_metadata(paths).get("train_overrides", {}) == (updates if committed else {})
+        assert not (paths.root / ".config.rollback.json").exists()
+
+
+def test_pending_rollback_rejects_unrelated_config_edit(prepared_run):
+    paths, original = prepared_run
+    changed = copy.deepcopy(original)
+    changed["train"]["compile_module"] = not original["train"]["compile_module"]
+    journal = paths.root / ".config.rollback.json"
+    journal.write_text(json.dumps({"previous": original, "new_hash": config_sha256(changed)}))
+    changed["train"]["compile_mode"] = "unexpected"
+    paths.resolved_config.write_text(json.dumps({"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": changed}))
+    with pytest.raises(ValueError, match="已被修改"), RunLock(paths):
+        pytest.fail("unexpected config accepted")
+    assert journal.exists()
+    assert json.loads(paths.resolved_config.read_text())["config"] == changed
+
+
+def test_new_run_file_respects_umask(tmp_path):
+    target = tmp_path / "latest.json"
+    script = """
+import sys
+from pathlib import Path
+from swapface.experiment import atomic_write_json
+
+atomic_write_json(Path(sys.argv[1]), {})
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(target)],
+        cwd=Path(__file__).parents[1], umask=0o027, check=True,
+    )
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o664])
+def test_atomic_update_preserves_permissions(prepared_run, mode):
+    paths, _ = prepared_run
+    paths.metadata.chmod(mode)
+    update_metadata(paths, status="running")
+    assert stat.S_IMODE(paths.metadata.stat().st_mode) == mode
+    assert load_metadata(paths)["status"] == "running"
+
+
+def test_atomic_permission_failure_leaves_original_intact(tmp_path):
+    target = tmp_path / "metadata.json"
+    target.write_text("{}")
+    target.chmod(0o640)
+    with patch("swapface.experiment.os.fchmod", side_effect=PermissionError), pytest.raises(PermissionError):
+        atomic_write_json(target, {"status": "running"})
+    assert target.read_text() == "{}"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert list(tmp_path.iterdir()) == [target]

@@ -1,16 +1,16 @@
-from typing import Literal
+from typing import Literal, get_args
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, autocast, nn
 
-from .functional import Reduction, _reduce_loss
+from .functional import Reduction, _reduce_loss, validate_reduction
 
 AdversarialLossType = Literal["hinge", "wgan", "ls", "bce"]
 
 
 class _BaseAdversarialLoss(nn.Module):
-    SUPPORTED_TYPES = frozenset({"hinge", "wgan", "ls", "bce"})
+    SUPPORTED_TYPES = frozenset(get_args(AdversarialLossType))
 
     def __init__(
         self,
@@ -21,8 +21,9 @@ class _BaseAdversarialLoss(nn.Module):
         super().__init__()
         if loss_type not in self.SUPPORTED_TYPES:
             raise ValueError(f"Unsupported loss_type: {loss_type!r}. Supported types: {sorted(self.SUPPORTED_TYPES)}")
+        validate_reduction(reduction)
         self.loss_type = loss_type
-        self.reduction = reduction
+        self.reduction: Reduction = reduction
         self.weight = weight
 
 
@@ -43,10 +44,8 @@ class DiscriminatorAdversarialLoss(_BaseAdversarialLoss):
 
     @staticmethod
     def _bce(fake_score: Tensor, real_score: Tensor) -> Tensor:
-        with autocast(device_type="cuda", enabled=False):
-            fake_score = fake_score.float()
-            real_score = real_score.float()
-            return F.binary_cross_entropy_with_logits(real_score, torch.ones_like(real_score), reduction="none") + F.binary_cross_entropy_with_logits(fake_score, torch.zeros_like(fake_score), reduction="none")
+        with autocast(device_type=fake_score.device.type, enabled=False):
+            return F.softplus(-real_score.float()) + F.softplus(fake_score.float())
 
     def forward(self, fake_score: Tensor, real_score: Tensor) -> Tensor:
         match self.loss_type:
@@ -58,6 +57,8 @@ class DiscriminatorAdversarialLoss(_BaseAdversarialLoss):
                 loss = self._ls(fake_score, real_score)
             case "bce":
                 loss = self._bce(fake_score, real_score)
+            case _:
+                raise ValueError(f"Unsupported loss_type: {self.loss_type!r}")
         return _reduce_loss(loss * self.weight, self.reduction)
 
 
@@ -74,9 +75,8 @@ class GeneratorAdversarialLoss(_BaseAdversarialLoss):
 
     @staticmethod
     def _bce(predicted_score: Tensor) -> Tensor:
-        with autocast(device_type="cuda", enabled=False):
-            predicted_score = predicted_score.float()
-            return F.binary_cross_entropy_with_logits(predicted_score, torch.ones_like(predicted_score), reduction="none")
+        with autocast(device_type=predicted_score.device.type, enabled=False):
+            return F.softplus(-predicted_score.float())
 
     def forward(self, predicted_score: Tensor) -> Tensor:
         match self.loss_type:
@@ -86,4 +86,6 @@ class GeneratorAdversarialLoss(_BaseAdversarialLoss):
                 loss = self._ls(predicted_score)
             case "bce":
                 loss = self._bce(predicted_score)
+            case _:
+                raise ValueError(f"Unsupported loss_type: {self.loss_type!r}")
         return _reduce_loss(loss * self.weight, self.reduction)

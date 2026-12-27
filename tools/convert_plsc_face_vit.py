@@ -3,12 +3,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import pickle
-from collections import OrderedDict
+import sys
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch import Tensor, nn
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from misc.models.id_encoder.vit import plsc_face_vit_b
 
@@ -16,11 +19,8 @@ PLSC_FACEVIT_B_SOURCE_SHA256 = "2bb7c1a8f1aaf060eb23361aa5d8f16010dec45adc870d01
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def _load_plsc_state_dict(path: Path) -> dict[str, np.ndarray]:
@@ -35,12 +35,12 @@ def _load_plsc_state_dict(path: Path) -> dict[str, np.ndarray]:
     return state_dict
 
 
-def convert_plsc_face_vit_b(source: Path) -> OrderedDict[str, Tensor]:
+def convert_plsc_face_vit_b(source: Path) -> dict[str, Tensor]:
     model = plsc_face_vit_b()
     target_state = model.state_dict()
     linear_weight_keys = {f"{name}.weight" if name else "weight" for name, module in model.named_modules() if isinstance(module, nn.Linear)}
 
-    converted: OrderedDict[str, Tensor] = OrderedDict()
+    converted: dict[str, Tensor] = {}
     for source_key, value in _load_plsc_state_dict(source).items():
         if source_key == "StructuredToParameterName@@":
             continue

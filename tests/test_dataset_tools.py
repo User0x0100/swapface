@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -17,6 +18,21 @@ from PIL import Image
 
 from tools import download_datasets as downloader
 from tools import postprocess_dataset as postprocess
+
+
+class ToolEntryPointTests(unittest.TestCase):
+    def test_direct_and_module_invocation(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for name, args, expected in (
+            ("download_datasets", ["--list"], "FFHQ"),
+            ("postprocess_dataset", ["fairface", "--help"], "--confidence"),
+        ):
+            for command in ([f"tools/{name}.py"], ["-m", f"tools.{name}"]):
+                with self.subTest(command=command):
+                    result = subprocess.run(
+                        [sys.executable, "-E", *command, *args], cwd=root, capture_output=True, text=True, check=True,
+                    )
+                    self.assertIn(expected, result.stdout)
 
 
 class DownloaderTests(unittest.TestCase):
@@ -58,10 +74,8 @@ class DownloaderTests(unittest.TestCase):
     def test_download_lock_rejects_second_instance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             destination = Path(td) / "data.bin"
-            with downloader.download_lock(destination):
-                with self.assertRaisesRegex(RuntimeError, "already being downloaded"):
-                    with downloader.download_lock(destination):
-                        self.fail("second lock unexpectedly acquired")
+            with downloader.download_lock(destination), self.assertRaisesRegex(RuntimeError, "already being downloaded"), downloader.download_lock(destination):
+                self.fail("second lock unexpectedly acquired")
 
     def test_parse_final_headers_uses_last_redirect_response(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -483,10 +497,8 @@ class PostprocessTests(unittest.TestCase):
     def test_output_lock_rejects_second_instance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             output = Path(td) / "out"
-            with postprocess.output_lock(output):
-                with self.assertRaisesRegex(RuntimeError, "already being processed"):
-                    with postprocess.output_lock(output):
-                        self.fail("second lock unexpectedly acquired")
+            with postprocess.output_lock(output), self.assertRaisesRegex(RuntimeError, "already being processed"), postprocess.output_lock(output):
+                self.fail("second lock unexpectedly acquired")
 
     def test_process_and_resume_missing_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:

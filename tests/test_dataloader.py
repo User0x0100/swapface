@@ -203,7 +203,7 @@ import builtins, sys
 from unittest.mock import patch
 import torch
 
-blocked = ("nvidia.dali", "torchcodec", "onnxruntime", "xformers", "tensorrt")
+blocked = ("nvidia.dali", "torchcodec", "onnxruntime", "xformers", "tensorrt", "cv2")
 real_import = builtins.__import__
 def guard(name, *args, **kwargs):
     if any(name == p or name.startswith(p + ".") for p in blocked):

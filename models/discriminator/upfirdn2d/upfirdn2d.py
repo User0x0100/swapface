@@ -8,10 +8,10 @@
 
 """Custom PyTorch ops for efficient resampling of 2D images."""
 
+import math
 import threading
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -74,13 +74,13 @@ def setup_filter(f, normalize: bool = True, flip_filter: bool = False, gain: int
     assert f.ndim in [0, 1, 2]
     assert f.numel() > 0
     if f.ndim == 0:
-        f = f[np.newaxis]
+        f = f.unsqueeze(0)
 
     # Separable?
     if separable is None:
         separable = f.ndim == 1 and f.numel() >= 8
     if f.ndim == 1 and not separable:
-        f = f.ger(f)
+        f = torch.outer(f, f)
     assert f.ndim == (1 if separable else 2)
 
     # Apply normalize, flip, gain, and device.
@@ -88,7 +88,9 @@ def setup_filter(f, normalize: bool = True, flip_filter: bool = False, gain: int
         f /= f.sum()
     if flip_filter:
         f = f.flip(list(range(f.ndim)))
-    f = f * (gain ** (f.ndim / 2))
+    if f.ndim == 1 and gain < 0:
+        raise ValueError(f"gain must be non-negative for separable 1D filters, got {gain}")
+    f = f * (math.sqrt(gain) if f.ndim == 1 else float(gain))
     return f
 
 
@@ -144,8 +146,10 @@ def _upfirdn2d_native(
     if f.ndim == 2:
         return _upfirdn2d_native_2d(x, f, upx, upy, downx, downy, padx0, padx1, pady0, pady1, flip_filter, gain)
 
-    x = _upfirdn2d_native_2d(x, f.unsqueeze(0), upx, 1, downx, 1, padx0, padx1, 0, 0, flip_filter, np.sqrt(gain))
-    return _upfirdn2d_native_2d(x, f.unsqueeze(1), 1, upy, 1, downy, 0, 0, pady0, pady1, flip_filter, np.sqrt(gain))
+    sqrt_gain_x = math.sqrt(abs(gain))
+    sqrt_gain_y = math.copysign(sqrt_gain_x, gain)
+    x = _upfirdn2d_native_2d(x, f.unsqueeze(0), upx, 1, downx, 1, padx0, padx1, 0, 0, flip_filter, sqrt_gain_x)
+    return _upfirdn2d_native_2d(x, f.unsqueeze(1), 1, upy, 1, downy, 0, 0, pady0, pady1, flip_filter, sqrt_gain_y)
 
 
 def upfirdn2d(
@@ -228,23 +232,23 @@ def upfirdn2d(
 
     initialize_upfirdn2d()
 
+    if f.device != x.device or f.dtype != torch.float32:
+        f = f.to(device=x.device, dtype=torch.float32)
+
     if f.ndim == 2:
         x = torch.ops.upfirdn2d.upfirdn2d(x, f, upx, upy, downx, downy, padx0, padx1, pady0, pady1, flip_filter, gain)
     else:
-        x = torch.ops.upfirdn2d.upfirdn2d(x, f.unsqueeze(0), upx, 1, downx, 1, padx0, padx1, 0, 0, flip_filter, np.sqrt(gain))
-        x = torch.ops.upfirdn2d.upfirdn2d(x, f.unsqueeze(1), 1, upy, 1, downy, 0, 0, pady0, pady1, flip_filter, np.sqrt(gain))
+        sqrt_gain_x = math.sqrt(abs(gain))
+        sqrt_gain_y = math.copysign(sqrt_gain_x, gain)
+        x = torch.ops.upfirdn2d.upfirdn2d(x, f.unsqueeze(0), upx, 1, downx, 1, padx0, padx1, 0, 0, flip_filter, sqrt_gain_x)
+        x = torch.ops.upfirdn2d.upfirdn2d(x, f.unsqueeze(1), 1, upy, 1, downy, 0, 0, pady0, pady1, flip_filter, sqrt_gain_y)
     return x
 
 
-_BINOMIAL_FILTERS: dict[int, list[float]] = {
-    1: [1.0],
-    2: [1.0, 1.0],
-    3: [1.0, 2.0, 1.0],
-    4: [1.0, 3.0, 3.0, 1.0],
-    5: [1.0, 4.0, 6.0, 4.0, 1.0],
-    6: [1.0, 5.0, 10.0, 10.0, 5.0, 1.0],
-    7: [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0],
-}
+def _binomial_filter(filt_size: int) -> list[float]:
+    if filt_size < 1:
+        raise ValueError(f"filt_size must be >= 1, got {filt_size}")
+    return [float(math.comb(filt_size - 1, k)) for k in range(filt_size)]
 
 
 class _FIRResample2d(nn.Module):
@@ -266,7 +270,7 @@ class _FIRResample2d(nn.Module):
         self.gain = gain
 
     def _register_binomial_filter(self, filt_size: int, flip_filter: bool) -> tuple[int, int]:
-        resample_filter = setup_filter(_BINOMIAL_FILTERS[filt_size], flip_filter=flip_filter)
+        resample_filter = setup_filter(_binomial_filter(filt_size), flip_filter=flip_filter)
         self.register_buffer("f", resample_filter, persistent=False)
         return _get_filter_size(resample_filter)
 
@@ -306,11 +310,13 @@ class UpFIRDn2d(_FIRResample2d):
 
 
 class DownFIRDn2d(_FIRResample2d):
-    """StyleGAN2 FIR prefilter for a following strided convolution.
+    """StyleGAN2 FIR prefilter (or fused decimating filter when ``decimate=True``).
 
-    This module does not decimate; the convolution with ``stride=scale_factor``
-    performs the actual downsampling. The convolution kernel size determines
-    FIR padding so the combined operation produces the intended resolution.
+    When ``decimate=False`` (default), this module only prefilters for a following
+    strided convolution with ``stride=scale_factor``. When ``decimate=True`` (only
+    valid with ``conv_kernel_size=1``), it decimates directly inside ``upfirdn2d``
+    so a subsequent 1×1 ``stride=1`` conv produces the identical result without
+    computing discarded pixels.
     """
 
     def __init__(
@@ -322,21 +328,25 @@ class DownFIRDn2d(_FIRResample2d):
         gain: int = 1,
         *,
         conv_kernel_size: int,
+        decimate: bool = False,
     ) -> None:
         super().__init__()
         if type(conv_kernel_size) is not int or conv_kernel_size <= 0 or conv_kernel_size % 2 != 1:
             raise ValueError("conv_kernel_size must be a positive odd integer")
         if type(scale_factor) is not int or scale_factor < 2:
             raise ValueError("scale_factor must be an integer >= 2")
+        if decimate and conv_kernel_size != 1:
+            raise ValueError("decimate=True is only valid for conv_kernel_size=1")
 
         fw, fh = self._register_binomial_filter(filt_size, flip_filter)
         padx0, padx1, pady0, pady1 = _parse_padding(padding)
-        # FIR padding for the next stride-`scale_factor` convolution.
+        # FIR padding for the next stride-`scale_factor` convolution (or fused decimation).
         px = fw - scale_factor + conv_kernel_size - 1
         py = fh - scale_factor + conv_kernel_size - 1
+        down = (scale_factor, scale_factor) if decimate else (1, 1)
         self._init_fir(
             up=(1, 1),
-            down=(1, 1),
+            down=down,
             padx=(padx0 + (px + 1) // 2, padx1 + px // 2),
             pady=(pady0 + (py + 1) // 2, pady1 + py // 2),
             flip_filter=flip_filter,
@@ -363,7 +373,7 @@ def backward(ctx, dy: Tensor):
     f = ctx.saved_tensors[0]
     _, _, ih, iw = ctx.x_shape
     _, _, oh, ow = dy.shape
-    fw, fh = f.shape
+    fh, fw = f.shape
     padx0, pady0 = ctx.padx0, ctx.pady0
     upx, upy, downx, downy = ctx.upx, ctx.upy, ctx.downx, ctx.downy
     flip_filter = ctx.flip_filter
@@ -380,8 +390,41 @@ def backward(ctx, dy: Tensor):
     if ctx.needs_input_grad[0]:
         dx = upfirdn2d(dy, f, downx, downy, upx, upy, px0, px1, py0, py1, not flip_filter, gain)
 
-    assert not ctx.needs_input_grad[1]
+    if ctx.needs_input_grad[1]:
+        raise NotImplementedError("upfirdn2d does not support gradients with respect to filter f")
     return dx, df, None, None, None, None, None, None, None, None, None, None
+
+
+def _upfirdn2d_fake(
+    x: Tensor,
+    f: Tensor,
+    upx: int,
+    upy: int,
+    downx: int,
+    downy: int,
+    padx0: int,
+    padx1: int,
+    pady0: int,
+    pady1: int,
+    flip_filter: bool,
+    gain: float,
+) -> Tensor:
+    del flip_filter, gain
+    torch._check(x.ndim == 4, lambda: "x must be rank 4")
+    torch._check(x.is_floating_point(), lambda: "x must be a floating-point tensor")
+    torch._check(f.ndim == 2, lambda: "f must be rank 2")
+    torch._check(f.dtype == torch.float32, lambda: "f must be float32")
+    torch._check(f.shape[0] >= 1 and f.shape[1] >= 1, lambda: "f must be at least 1x1")
+    torch._check(upx >= 1 and upy >= 1, lambda: "upsampling factor must be at least 1")
+    torch._check(downx >= 1 and downy >= 1, lambda: "downsampling factor must be at least 1")
+    n, c, h, w = x.shape
+    kh, kw = f.shape
+    torch._check(h >= 1 and w >= 1, lambda: "x spatial dimensions must be at least 1x1")
+    out_h = (h * upy + pady0 + pady1 - kh + downy) // downy
+    out_w = (w * upx + padx0 + padx1 - kw + downx) // downx
+    torch._check(out_h >= 1 and out_w >= 1, lambda: "output must be at least 1x1")
+    memory_format = torch._prims_common.suggest_memory_format(x)
+    return torch.empty((n, c, out_h, out_w), dtype=x.dtype, device=x.device, memory_format=memory_format)
 
 
 _kernel_loaded = False
@@ -404,7 +447,7 @@ def initialize_upfirdn2d() -> None:
         if _kernel_loaded:
             return
 
-        from torch.library import register_autograd
+        from torch.library import register_autograd, register_fake
         from torch.utils.cpp_extension import load
 
         base_dir = Path(__file__).resolve().parent
@@ -417,5 +460,6 @@ def initialize_upfirdn2d() -> None:
             extra_cflags=["-O3"],
         )
 
+        register_fake("upfirdn2d::upfirdn2d", _upfirdn2d_fake)
         register_autograd("upfirdn2d::upfirdn2d", backward, setup_context=setup_context)
         _kernel_loaded = True

@@ -231,7 +231,7 @@ def test_branch_cli_persists_actual_discriminator_origin(no_pretrained_weights, 
     monkeypatch.setattr(training_module, "_configure_training_runtime", lambda: None)
     monkeypatch.setattr(training_module.Trainer, "train", lambda self: None)
     monkeypatch.setattr(
-        sys, "argv", ["swapface.train", "--branch-from", str(checkpoint_path),
+        sys, "argv", ["swapface.train", "branch", "--from", str(checkpoint_path),
                       "--config", str(config_path), "--runs-root", str(runs_root)],
     )
     training_module.main()

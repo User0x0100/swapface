@@ -36,12 +36,13 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import torch
 from numpy import ndarray
 from nvidia.dali import Pipeline, fn, pipeline_def
 from nvidia.dali.math import clamp
 from nvidia.dali.types import DALIDataType, DALIImageType, DALIInterpType
 
-from misc.face_alignment import ffhq_to_arcface_112, make_ffhq_to_arcface_112_grid
+from misc.face_alignment import make_ffhq_to_arcface_112_grid
 
 from .dataloader_common import (
     FFHQ_TO_ARCFACE112_ROI,
@@ -49,11 +50,12 @@ from .dataloader_common import (
     ImageDecoderBackend,
     ImagePairSampler,
     ImageSource,
+    TrainingBatch,
     effective_source_alignments,
     generation_alignment_rois,
     is_identity_geometry,
-    prepare_source_identity_faces,
     read_pair_with_retry,
+    resolve_source_identity_faces,
     source_identity_mode,
     validate_geometry_ranges,
     validate_loader_common_args,
@@ -353,7 +355,6 @@ class _DALITrainingDataLoader:
         alignment: str = "ffhq",
         **config,
     ) -> None:
-        import torch
         from nvidia.dali.plugin.pytorch import DALIGenericIterator, LastBatchPolicy
 
         if alignment not in ("ffhq", "arcface"):
@@ -382,12 +383,13 @@ class _DALITrainingDataLoader:
         )
         self._source_ffhq_grid = make_ffhq_to_arcface_112_grid(img_resolution, batch_size, device) if self.identity_mode != "direct" else None
 
-    def next(self):
+    def next(self) -> TrainingBatch:
         data = self._iterator.next()[0]
-        if self.identity_mode == "direct":
-            identity = data["src_arcface_faces"]
-        elif self.identity_mode == "ffhq":
-            identity = ffhq_to_arcface_112(data["src"], self._source_ffhq_grid)
-        else:
-            identity = prepare_source_identity_faces(data["src"], data["src_arcface_faces"], data["src_arcface_mask"], self._source_ffhq_grid)
-        return data["src"], data["dst"], data["dst_canonical"], data["theta_restore"], data["same_mask"], identity
+        identity = resolve_source_identity_faces(
+            self.identity_mode,
+            data["src"],
+            data.get("src_arcface_faces"),
+            data.get("src_arcface_mask"),
+            self._source_ffhq_grid,
+        )
+        return TrainingBatch(data["src"], data["dst"], data["dst_canonical"], data["theta_restore"], data["same_mask"], identity)

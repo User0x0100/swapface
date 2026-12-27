@@ -5,7 +5,7 @@ from huggingface_hub import hf_hub_download
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ...models import MODEL_REPOSITORY_ID, ImageInputRange
+from ...models import IMAGENET_MEAN, IMAGENET_STD, MODEL_REPOSITORY_ID, ImageInputRange
 
 FACE_PARSING_NUM_CLASSES = 19
 
@@ -30,16 +30,8 @@ class FaceMasker(nn.Module):
         self.input_range = input_range
         self.mode = mode
 
-        self.register_buffer(
-            "mean",
-            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float).view(1, 3, 1, 1),
-            persistent=False,
-        )
-        self.register_buffer(
-            "std",
-            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float).view(1, 3, 1, 1),
-            persistent=False,
-        )
+        self.register_buffer("mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
         self.register_buffer(
             "face_part_indices",
             torch.tensor([1, 2, 3, 4, 5, 6, 10, 11, 12, 13], dtype=torch.long),
@@ -69,7 +61,18 @@ class FaceMasker(nn.Module):
 
             self.model = BiSeNet(n_classes=FACE_PARSING_NUM_CLASSES)
             weight_path = hf_hub_download(repo_id=MODEL_REPOSITORY_ID, filename="79999_iter.pth")
-            self.model.load_state_dict(torch.load(weight_path, map_location=torch.device("cpu"), weights_only=True))
+            state_dict = torch.load(weight_path, map_location=torch.device("cpu"), weights_only=True)
+            # 过滤训练阶段遗留的辅助输出头（推理前向不使用）。
+            state_dict = {key: value for key, value in state_dict.items() if not key.startswith(("conv_out16.", "conv_out32."))}
+            self.model.load_state_dict(state_dict)
+
+        self.requires_grad_(False)
+        # 当前 occlusion checkpoint 在 eval 模式下会输出全零，需保持 train() 使用 batch BN 统计。
+        self.train(self.mode == "occlusion")
+
+    def train(self, mode: bool = True) -> "FaceMasker":
+        """parsing 始终保持 eval；occlusion 需保持 train 以启用 batch BN 统计。"""
+        return super().train(self.mode == "occlusion")
 
     def _predict_scores(self, images: Tensor) -> Tensor:
         height, width = images.shape[-2:]
@@ -79,17 +82,8 @@ class FaceMasker(nn.Module):
         else:
             images = F.interpolate(images, [512, 512], mode="bicubic")
 
-        match self.input_range:
-            case ImageInputRange.MINUS_ONE_TO_ONE:
-                images = images.add(1.0).mul(0.5)
-            case ImageInputRange.ZERO_TO_255:
-                images = images.div(255.0)
-            case ImageInputRange.ZERO_TO_ONE:
-                pass
-
-        mean = self.get_buffer("mean")
-        std = self.get_buffer("std")
-        images = images.sub(mean).div(std)
+        images = self.input_range.to_zero_one(images)
+        images = images.sub(self.get_buffer("mean")).div(self.get_buffer("std"))
 
         scores: Tensor = self.model(images)
         return F.interpolate(scores, (height, width), mode="bicubic")

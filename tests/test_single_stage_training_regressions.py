@@ -182,6 +182,17 @@ def test_wfm_teacher_is_detached_but_fake_gradient_is_preserved(kind: str) -> No
     assert real.grad is None
 
 
+def test_zero_weight_wfm_preview_has_zero_gradient() -> None:
+    trainer = object.__new__(Trainer)
+    fake = torch.randn(2, 3, 16, 16, requires_grad=True)
+    features = [fake * 2, fake.square()]
+    loss = WeakFeatureMatchingLoss({0: 0.0, 1: 0.0})(features, [x.detach() for x in features])
+    heat, grad = trainer.loss_grad_map(loss, fake)
+    assert loss.count_nonzero() == 0
+    torch.testing.assert_close(grad, torch.zeros_like(fake))
+    assert heat.count_nonzero() == 0
+
+
 def test_branch_can_change_loss_teacher_without_changing_generator_encoder() -> None:
     ckpt = {"identity_encoders": {"generator": "BLENDFACE", "identity_loss": "BLENDFACE"}}
     kwargs = {"generator_provider": "BLENDFACE", "identity_loss_provider": "MS1MV3_ARCFACE_R50_FP16"}

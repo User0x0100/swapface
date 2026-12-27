@@ -1,8 +1,10 @@
 """Inference-only identity conditioning split for InSwapper and StyleGAN2 models.
 
 All identity-to-modulation weights live exclusively in IdentityProjection. The
-runtime receives only precomputed modulation values; training is unchanged.
+runtime receives only precomputed modulation values and reuses the exact same
+core forward helpers as the training generators to prevent drift.
 """
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -11,8 +13,18 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from models.networks import Generator, IDInject, InSwapper, StyleGAN2Swap, residual_rms_norm
-from models.stylegan2 import ModulatedConv2d, StyledConv, SynthesisStage, ToMask, ToOutput, mask_guided_target_features, mask_probability, stylegan2_mask_layer_index
+from models.networks import Generator, IDInject, InSwapper, StyleGAN2Swap, apply_film, residual_rms_norm
+from models.stylegan2 import (
+    ModulatedConv2d,
+    StyledConv,
+    SynthesisStage,
+    ToOutput,
+    mask_guided_target_features,
+    mask_probability,
+    modulated_conv2d_forward,
+    styled_conv_postprocess,
+    stylegan2_mask_layer_index,
+)
 
 
 def _static_condition_slices(conditioning: Tensor, widths: list[int]) -> list[Tensor]:
@@ -24,7 +36,7 @@ def _static_condition_slices(conditioning: Tensor, widths: list[int]) -> list[Te
     styles: list[Tensor] = []
     start = 0
     for width in widths:
-        styles.append(conditioning[:, start:start + width])
+        styles.append(conditioning[:, start : start + width])
         start += width
     return styles
 
@@ -46,15 +58,14 @@ class InSwapperProjection(nn.Module):
 
 
 class PrecomputedFiLM(nn.Module):
+    """Thin wrapper delegating to ``apply_film`` (retains module boundary without Linear weights)."""
+
     def __init__(self, channels: int) -> None:
         super().__init__()
         self.channels = channels
 
     def forward(self, x: Tensor, gamma_beta: Tensor) -> Tensor:
-        # Static channel slices are exported as ONNX Slice, not SplitToSequence.
-        gamma = gamma_beta[:, :self.channels]
-        beta = gamma_beta[:, self.channels:self.channels * 2]
-        return x * gamma[:, :, None, None] + beta[:, :, None, None]
+        return apply_film(x, gamma_beta)
 
 
 class PrecomputedIDInject(nn.Module):
@@ -74,6 +85,7 @@ class PrecomputedIDInject(nn.Module):
 
 class PrecomputedInSwapper(nn.Module):
     """Client U-Net with identity modulation precomputed by the server."""
+
     def __init__(self, generator: InSwapper) -> None:
         super().__init__()
         self.img_resolution = generator.img_resolution
@@ -88,26 +100,25 @@ class PrecomputedInSwapper(nn.Module):
         self.condition_width = sum(self.style_widths)
 
     def forward(self, target: Tensor, conditioning: Tensor) -> Tensor:
-        x = target if target.shape[-2:] == (self.img_resolution, self.img_resolution) else F.interpolate(target, size=self.img_resolution, mode="bilinear", align_corners=False)
-        x = self.from_rgb(x)
-        skips: dict[int, Tensor] = {}
-        last_skip = len(self.decoder) - 1
-        if last_skip in self.skip_layers:
-            skips[last_skip] = x
-        for encoder_index, block in enumerate(self.encoder):
-            x = block(x)
-            skip_index = len(self.encoder) - encoder_index - 2
-            if skip_index in self.skip_layers:
-                skips[skip_index] = x
         styles = _static_condition_slices(conditioning, self.style_widths)
-        for i, block in enumerate(self.layers):
-            x = block(x, styles[2 * i], styles[2 * i + 1])
-        for i, block in enumerate(self.decoder):
-            x = block(x)
-            if i in self.skip_layers:
-                feature = skips.pop(i)
-                x = torch.cat((x, feature), dim=1) if self.skip_mode == "cat" else x + feature
-        return self.to_rgb(x)
+
+        def apply_bottleneck(feature: Tensor) -> Tensor:
+            for i, block in enumerate(self.layers):
+                feature = block(feature, styles[2 * i], styles[2 * i + 1])
+            return feature
+
+        result, _ = InSwapper.run_unet(
+            target,
+            img_resolution=self.img_resolution,
+            from_rgb=self.from_rgb,
+            encoder=self.encoder,
+            decoder=self.decoder,
+            to_rgb=self.to_rgb,
+            skip_layers=self.skip_layers,
+            skip_mode=self.skip_mode,
+            apply_bottleneck=apply_bottleneck,
+        )
+        return result
 
 
 def _modulated_layers(generator: nn.Module) -> list[ModulatedConv2d]:
@@ -137,6 +148,8 @@ class StyleGAN2Projection(nn.Module):
 
 
 class PrecomputedModulatedConv2d(nn.Module):
+    """Thin client wrapper sharing ``modulated_conv2d_forward`` while omitting modulation Linear weights."""
+
     def __init__(self, layer: ModulatedConv2d) -> None:
         super().__init__()
         self.in_ch = layer.in_ch
@@ -147,24 +160,20 @@ class PrecomputedModulatedConv2d(nn.Module):
         self.scale = layer.scale
         self.weight = deepcopy(layer.weight)
         self.blur = deepcopy(layer.blur) if layer.upsample else None
-        # Deliberately omit layer.modulation and all of its weights.
 
     def forward(self, x: Tensor, style: Tensor) -> Tensor:
-        batch, channels, height, width = x.shape
-        weight = self.weight * self.scale * style.reshape(batch, 1, self.in_ch, 1, 1)
-        if self.demodulate:
-            demod = torch.rsqrt(weight.float().square().sum(dim=(2, 3, 4)) + 1e-8)
-            weight = weight * demod.to(weight.dtype).reshape(batch, self.out_ch, 1, 1, 1)
-        if self.upsample:
-            weight = weight.reshape(batch, self.out_ch, self.in_ch, self.kernel_size, self.kernel_size)
-            weight = weight.transpose(1, 2).reshape(batch * self.in_ch, self.out_ch, self.kernel_size, self.kernel_size)
-            x = F.conv_transpose2d(x.reshape(1, batch * channels, height, width), weight, stride=2, groups=batch)
-            x = x.reshape(batch, self.out_ch, x.shape[-2], x.shape[-1])
-            assert self.blur is not None
-            return self.blur(x)
-        weight = weight.reshape(batch * self.out_ch, self.in_ch, self.kernel_size, self.kernel_size)
-        x = F.conv2d(x.reshape(1, batch * channels, height, width), weight, padding=self.kernel_size // 2, groups=batch)
-        return x.reshape(batch, self.out_ch, height, width)
+        return modulated_conv2d_forward(
+            x,
+            self.weight,
+            style,
+            scale=self.scale,
+            in_ch=self.in_ch,
+            out_ch=self.out_ch,
+            kernel_size=self.kernel_size,
+            demodulate=self.demodulate,
+            upsample=self.upsample,
+            blur=self.blur,
+        )
 
 
 class PrecomputedStyledConv(nn.Module):
@@ -178,42 +187,36 @@ class PrecomputedStyledConv(nn.Module):
         self.bias = deepcopy(layer.bias)
 
     def forward(self, x: Tensor, style: Tensor, target_feat: Tensor | None) -> Tensor:
-        x = self.conv(x, style)
-        if self.inject_target:
-            if target_feat is None:
-                raise ValueError("target_feat is required for an enabled injection layer")
-            injected = self.inject_gain * target_feat
-            x = torch.cat((x, injected), dim=1) if self.inject_mode == "concat" else x + injected
-        return F.leaky_relu(x + self.bias, negative_slope=0.2) * (2.0 ** 0.5)
+        return styled_conv_postprocess(
+            self.conv(x, style),
+            self.bias,
+            inject_target=self.inject_target,
+            inject_mode=self.inject_mode,
+            inject_gain=getattr(self, "inject_gain", None),
+            target_feat=target_feat,
+        )
 
 
 class PrecomputedToOutput(nn.Module):
+    """Unified precomputed output head for both RGB and Mask branches."""
+
     def __init__(self, layer: ToOutput) -> None:
         super().__init__()
         self.conv = PrecomputedModulatedConv2d(layer.conv)
-        self.bias = deepcopy(layer.bias)
+        self.bias = deepcopy(layer.bias) if layer.bias is not None else None
         self.upsample = deepcopy(layer.upsample)
+        self.fp32_out = layer.fp32_out
 
     def forward(self, x: Tensor, style: Tensor, previous: Tensor | None) -> Tensor:
-        out = self.conv(x, style) + self.bias
+        out = self.conv(x, style)
+        if self.bias is not None:
+            out = out + self.bias
+        if self.fp32_out:
+            out = out.float()
         if previous is not None:
             assert self.upsample is not None
             out = out + self.upsample(previous)
         return out
-
-
-class PrecomputedToMask(nn.Module):
-    def __init__(self, layer: ToMask) -> None:
-        super().__init__()
-        self.conv = PrecomputedModulatedConv2d(layer.conv)
-        self.upsample = deepcopy(layer.upsample)
-
-    def forward(self, x: Tensor, style: Tensor, previous_logits: Tensor | None) -> Tensor:
-        logits = self.conv(x, style).float()
-        if previous_logits is not None:
-            assert self.upsample is not None
-            logits = logits + self.upsample(previous_logits)
-        return logits
 
 
 class PrecomputedSynthesisStage(nn.Module):
@@ -222,7 +225,7 @@ class PrecomputedSynthesisStage(nn.Module):
         self.conv0 = PrecomputedStyledConv(stage.conv0)
         self.conv1 = PrecomputedStyledConv(stage.conv1)
         self.to_rgb = PrecomputedToOutput(stage.to_rgb)
-        self.to_mask = PrecomputedToMask(stage.to_mask) if stage.to_mask is not None else None
+        self.to_mask = PrecomputedToOutput(stage.to_mask) if stage.to_mask is not None else None
 
     def forward(
         self, x: Tensor, styles: tuple[Tensor, ...], target_feat: Tensor | None, rgb: Tensor, mask: Tensor | None,
@@ -251,13 +254,14 @@ class PrecomputedStyleGAN2(nn.Module):
         self.constant = deepcopy(generator.constant)
         self.conv_first = PrecomputedStyledConv(generator.conv_first)
         self.to_rgb_first = PrecomputedToOutput(generator.to_rgb_first)
-        self.to_mask_first = PrecomputedToMask(generator.to_mask_first) if generator.to_mask_first is not None else None
+        self.to_mask_first = PrecomputedToOutput(generator.to_mask_first) if generator.to_mask_first is not None else None
         self.stages = nn.ModuleList(PrecomputedSynthesisStage(stage) for stage in generator.stages)
         self.style_widths = [layer.in_ch for layer in _modulated_layers(generator)]
         self.condition_width = sum(self.style_widths)
 
     def forward(self, target: Tensor, conditioning: Tensor) -> Tensor:
-        target = F.interpolate(target, size=self.img_resolution, mode="bilinear", align_corners=False)
+        if target.shape[-2:] != (self.img_resolution, self.img_resolution):
+            target = F.interpolate(target, size=self.img_resolution, mode="bilinear", align_corners=False)
         features = self.encoder(target) if self.encoder is not None else {}
         styles = _static_condition_slices(conditioning, self.style_widths)
         x = self.constant.expand(target.shape[0], -1, -1, -1)
@@ -275,7 +279,7 @@ class PrecomputedStyleGAN2(nn.Module):
                     interpolation=self.mask_guidance_interpolation,
                 )
             index = offset + stage_width * i
-            stage_styles = tuple(styles[index:index + stage_width])
+            stage_styles = tuple(styles[index : index + stage_width])
             x, rgb, mask_logits = stage(x, stage_styles, target_feat, rgb, mask_logits)
         return rgb
 
@@ -313,6 +317,7 @@ class SplitIdentityEncoder(nn.Module):
 
 class SplitGenerator(nn.Module):
     """Client artifact: target image + precomputed condition -> final RGB."""
+
     def __init__(self, generator: Generator) -> None:
         super().__init__()
         self.img_resolution = generator.img_resolution

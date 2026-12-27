@@ -7,6 +7,17 @@ from torch import Tensor, nn
 from .stylegan2 import Generator as StyleGAN2Generator
 
 
+def apply_film(x: Tensor, gamma_beta: Tensor) -> Tensor:
+    """Apply precomputed channel-wise FiLM scale/bias using static ONNX-friendly slices."""
+    channels = x.shape[1]
+    if gamma_beta.shape[1] != channels * 2:
+        raise ValueError(f"gamma_beta 通道数必须为 {channels * 2}，实际为 {gamma_beta.shape[1]}")
+    # 静态 Slice 与 chunk 等价，避免无优化 ONNX 导出 CPU-only SplitToSequence。
+    gamma = gamma_beta[:, :channels]
+    beta = gamma_beta[:, channels : channels * 2]
+    return x * gamma[:, :, None, None] + beta[:, :, None, None]
+
+
 class FiLM(nn.Module):
     def __init__(
         self, channels: int, w_dim: int, *,
@@ -22,11 +33,7 @@ class FiLM(nn.Module):
         nn.init.zeros_(self.linear.bias[channels:])
 
     def forward(self, x: Tensor, id_feat: Tensor) -> Tensor:
-        gamma_beta = self.linear(id_feat)
-        channels = self.linear.out_features // 2
-        # 静态 Slice 与 chunk 等价，避免无优化 ONNX 导出 CPU-only SplitToSequence。
-        gamma, beta = gamma_beta[:, :channels], gamma_beta[:, channels:]
-        return x * gamma[:, :, None, None] + beta[:, :, None, None]
+        return apply_film(x, self.linear(id_feat))
 
 
 def residual_rms_norm(x: Tensor) -> Tensor:
@@ -52,13 +59,8 @@ class IDInject(nn.Module):
         self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, padding_mode="reflect")
 
     def forward(self, x: Tensor, w: Tensor) -> Tensor:
-        residual = self.conv0(x)
-        residual = self.film0(residual_rms_norm(residual), w)
-        residual = self.act(residual)
-
-        residual = self.conv1(residual)
-        residual = self.film1(residual_rms_norm(residual), w)
-
+        residual = self.act(self.film0(residual_rms_norm(self.conv0(x)), w))
+        residual = self.film1(residual_rms_norm(self.conv1(residual)), w)
         return x + residual
 
 
@@ -180,26 +182,51 @@ class InSwapper(nn.Module):
                     conv = self.decoder[index + 1][1] if index + 1 < depth else self.to_rgb[0]
                     conv.weight[:, conv.in_channels // 2:].mul_(0.1 if resolution <= 64 else 0.25)
 
-    def forward(self, x: Tensor, id_feat: Tensor, return_resize_in: bool = False) -> Tensor | tuple[Tensor, Tensor]:
-        resized = x if x.shape[-2:] == (self.img_resolution, self.img_resolution) else F.interpolate(x, size=self.img_resolution, mode="bilinear", align_corners=False)
-        feature = self.from_rgb(resized)
+    @staticmethod
+    def run_unet(
+        x: Tensor,
+        *,
+        img_resolution: int,
+        from_rgb: nn.Module,
+        encoder: nn.ModuleList,
+        decoder: nn.ModuleList,
+        to_rgb: nn.Module,
+        skip_layers: tuple[int, ...],
+        skip_mode: str,
+        apply_bottleneck,
+    ) -> tuple[Tensor, Tensor]:
+        resized = x if x.shape[-2:] == (img_resolution, img_resolution) else F.interpolate(x, size=img_resolution, mode="bilinear", align_corners=False)
+        feature = from_rgb(resized)
         # Retain only encoder features consumed by enabled Decoder skip layers.
         skips: dict[int, Tensor] = {}
-        last_skip = len(self.decoder) - 1
-        if last_skip in self.skip_layers:
+        last_skip = len(decoder) - 1
+        if last_skip in skip_layers:
             skips[last_skip] = feature
-        for encoder_index, block in enumerate(self.encoder):
+        for encoder_index, block in enumerate(encoder):
             feature = block(feature)
-            skip_index = len(self.encoder) - encoder_index - 2
-            if skip_index in self.skip_layers:
+            skip_index = len(encoder) - encoder_index - 2
+            if skip_index in skip_layers:
                 skips[skip_index] = feature
-        feature = self.latent_space(feature, self.w_space_map(id_feat))
-        for index, block in enumerate(self.decoder):
+        feature = apply_bottleneck(feature)
+        for index, block in enumerate(decoder):
             feature = block(feature)
-            if index in self.skip_layers:
+            if index in skip_layers:
                 target_feature = skips.pop(index)
-                feature = torch.cat((feature, target_feature), dim=1) if self.skip_mode == "cat" else feature + target_feature
-        result = self.to_rgb(feature)
+                feature = torch.cat((feature, target_feature), dim=1) if skip_mode == "cat" else feature + target_feature
+        return to_rgb(feature), resized
+
+    def forward(self, x: Tensor, id_feat: Tensor, return_resize_in: bool = False) -> Tensor | tuple[Tensor, Tensor]:
+        result, resized = self.run_unet(
+            x,
+            img_resolution=self.img_resolution,
+            from_rgb=self.from_rgb,
+            encoder=self.encoder,
+            decoder=self.decoder,
+            to_rgb=self.to_rgb,
+            skip_layers=self.skip_layers,
+            skip_mode=self.skip_mode,
+            apply_bottleneck=lambda feat: self.latent_space(feat, self.w_space_map(id_feat)),
+        )
         return (result, resized) if return_resize_in else result
 
 
@@ -335,50 +362,6 @@ class Generator(nn.Module):
 
 
 if __name__ == "__main__":
-    import argparse
-    import tomllib
-    from pathlib import Path
+    from tools.profile_model import main
 
-    from fvcore.nn import FlopCountAnalysis
-    from torchinfo import summary
-
-    from swapface.config import _normalize_generator
-
-    parser = argparse.ArgumentParser(description="统计单阶段 Generator 的参数量与推理计算量")
-    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "experiments/train.toml")
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    args = parser.parse_args()
-    if args.batch_size < 1:
-        parser.error("--batch-size must be positive")
-
-    with args.config.open("rb") as file:
-        network_cfg = _normalize_generator({"generator": tomllib.load(file)["generator"]})
-    device_name = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
-    device = torch.device(device_name)
-    model = Generator(**network_cfg).to(device).eval()
-    target = torch.randn(args.batch_size, 3, network_cfg["img_resolution"], network_cfg["img_resolution"], device=device)
-    identity = torch.randn(args.batch_size, network_cfg["id_dim"], device=device)
-
-    summary(
-        model,
-        input_data=(target, identity),
-        depth=3,
-        col_names=("input_size", "output_size", "num_params", "kernel_size", "mult_adds"),
-        row_settings=("var_names",),
-    )
-    with torch.inference_mode():
-        output = model(target, identity)
-    print(f"output: {tuple(output.shape)}")
-    print("NetWork_Info:")
-    for key, value in network_cfg.items():
-        print(f"  {key:30}: {value}")
-
-    flops = FlopCountAnalysis(model, (target, identity))
-    flops.unsupported_ops_warnings(False)
-    macs = flops.total()
-    print(f"\n模型总MACs（fvcore 可统计算子）: {macs / 1e9:.4f} GMACs")
-    print(f"约合FLOPs（按 1 MAC = 2 FLOPs）: {2 * macs / 1e9:.4f} GFLOPs")
-    unsupported = flops.unsupported_ops()
-    if unsupported:
-        print(f"未计入算子: {', '.join(sorted(unsupported))}")
+    main(default_target="generator")

@@ -5,6 +5,7 @@ description = "Experimental SwapFace training workspace"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "huggingface-hub>=1.32.0",
+    "httpx[socks]>=0.28.1",
     "numpy",
     "onnx",
     "onnxscript",
@@ -12,12 +13,10 @@ dependencies = [
     "pillow",
     "tensorboard",
     "tqdm",
-    "fvcore",
     "torchinfo",
     "timm>=1.0.0",
     "ninja",
-    "scipy",
-    "httpx[socks]>=0.28.1",
+    "pydantic>=2.0",
     "pyarrow>=25.0.1",
 ]
 
@@ -28,9 +27,10 @@ nvidia-train = [
     "torch",
     "torchvision",
     "numpy",
-    "opencv-python",
     "pillow",
+    "pydantic>=2.0",
     "huggingface-hub>=1.32.0",
+    "httpx[socks]>=0.28.1",
     "tensorboard",
     "tqdm",
     "timm>=1.0.0",
@@ -45,7 +45,6 @@ nvidia = [
     "torchcodec",
     "nvidia-dali-cuda120",
     "onnxruntime-gpu",
-    "xformers",
     "tensorrt-cu12",
 ]
 rocm = [

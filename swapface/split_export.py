@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -89,17 +89,6 @@ def _validate_onnx(path: Path, *, client: bool) -> None:
             raise RuntimeError("客户端 ONNX 输入协议不匹配")
 
 
-def _prune_export_reports(stage: Path, keep: set[Path]) -> None:
-    """Only publish the two ONNX models and manifest, not export reports."""
-    for entry in stage.iterdir():
-        if entry in keep:
-            continue
-        if entry.is_dir():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-
-
 def _file_sha256(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
@@ -124,7 +113,7 @@ def export_split(
     """
     if batch_size <= 0:
         raise ValueError("batch_size 必须为正数")
-    export_options = export_options or OnnxExportOptions(opset_version=18)
+    export_options = replace(export_options or OnnxExportOptions(opset_version=18), report=False)
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", file_prefix):
         raise ValueError("file_prefix 必须是安全的文件名，不能包含路径分隔符")
 
@@ -196,7 +185,6 @@ def export_split(
             options=export_options, export_dir=stage,
         )
         _validate_onnx(server_path, client=False)
-        _prune_export_reports(stage, {client_path, server_path})
 
         manifest = contract | {
             "step": step,

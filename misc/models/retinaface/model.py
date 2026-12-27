@@ -1,6 +1,6 @@
-from collections import OrderedDict
+from functools import lru_cache, partial
 from math import ceil
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import torch
 import torch.nn.functional as F
@@ -109,34 +109,27 @@ class RetinaFace(nn.Module):
         self.ssh2 = SSH(out_channels, out_channels)
         self.ssh3 = SSH(out_channels, out_channels)
 
-        self.ClassHead = self._make_class_head(fpn_num=3, inchannels=config["out_channel"])
-        self.BboxHead = self._make_bbox_head(fpn_num=3, inchannels=config["out_channel"])
-        self.LandmarkHead = self._make_landmark_head(fpn_num=3, inchannels=config["out_channel"])
+        self.ClassHead = nn.ModuleList(ClassHead(config["out_channel"], 2) for _ in range(3))
+        self.BboxHead = nn.ModuleList(BboxHead(config["out_channel"], 2) for _ in range(3))
+        self.LandmarkHead = nn.ModuleList(LandmarkHead(config["out_channel"], 2) for _ in range(3))
 
         state_dict: dict[str, Tensor] = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         state_dict = {key.removeprefix("module."): value for key, value in state_dict.items()}
         self.load_state_dict(state_dict)
+        self.eval().requires_grad_(False)
 
         self.config = config
-        self._priors_cache: OrderedDict[tuple[int, int, str], Tensor] = OrderedDict()
+        self._cached_priors = _make_priors_cache(config)
 
-    def _make_class_head(self, fpn_num: int = 3, inchannels: int = 64, anchor_num: int = 2) -> nn.ModuleList:
-        heads = nn.ModuleList()
-        for _ in range(fpn_num):
-            heads.append(ClassHead(inchannels, anchor_num))
-        return heads
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        # 实例绑定的 LRU 包装器不可序列化，设备上的缓存也无需随模型传输。
+        state.pop("_cached_priors", None)
+        return state
 
-    def _make_bbox_head(self, fpn_num: int = 3, inchannels: int = 64, anchor_num: int = 2) -> nn.ModuleList:
-        heads = nn.ModuleList()
-        for _ in range(fpn_num):
-            heads.append(BboxHead(inchannels, anchor_num))
-        return heads
-
-    def _make_landmark_head(self, fpn_num: int = 3, inchannels: int = 64, anchor_num: int = 2) -> nn.ModuleList:
-        heads = nn.ModuleList()
-        for _ in range(fpn_num):
-            heads.append(LandmarkHead(inchannels, anchor_num))
-        return heads
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._cached_priors = _make_priors_cache(self.config)
 
     def detect(
         self,
@@ -194,13 +187,7 @@ class RetinaFace(nn.Module):
             raise TypeError("images 必须为 Tensor 或 tuple/list[Tensor]")
 
         # Preprocess out-of-place so detect() never mutates caller-owned tensors.
-        match self.input_range:
-            case ImageInputRange.MINUS_ONE_TO_ONE:
-                batch = batch.add(1.0).mul(127.5)
-            case ImageInputRange.ZERO_TO_ONE:
-                batch = batch.mul(255.0)
-            case ImageInputRange.ZERO_TO_255:
-                pass
+        batch = self.input_range.to_zero_255(batch)
 
         if self.color_order == "rgb":
             batch = batch[:, [2, 1, 0]]
@@ -311,8 +298,8 @@ class RetinaFace(nn.Module):
         坐标以相对图像宽高的归一化值表示（cx, cy, w, h），与 decode_boxes /
         decode_landmarks 的输入约定一致。
 
-        结果以 (height, width, device) 为 key 缓存在 _priors_cache（LRU，最多 10 种分辨率），
-        避免重复计算。
+        结果以 (height, width, device) 为 key 缓存在 _cached_priors（LRU，最多 10 种分辨率），
+        避免重复计算。返回的缓存张量视为只读，调用方不得原地修改。
 
         Args:
             height: 输入图像高度（像素）。
@@ -325,49 +312,49 @@ class RetinaFace(nn.Module):
             N = sum(ceil(height/step) * ceil(width/step) * len(min_sizes[k]) for k in levels)
         """
         device_obj = torch.device(device)
-        key = (height, width, str(device_obj))
-        if key in self._priors_cache:
-            self._priors_cache.move_to_end(key)
-            return self._priors_cache[key]
+        return self._cached_priors(height, width, str(device_obj))
 
-        min_sizes, steps, clip = (
-            self.config["min_sizes"],
-            self.config["steps"],
-            self.config["clip"],
+
+def _build_priors_for_config(
+    height: int,
+    width: int,
+    device_str: str,
+    *,
+    min_sizes: tuple[tuple[int, ...], ...],
+    steps: tuple[int, ...],
+    clip: bool,
+) -> Tensor:
+    device_obj = torch.device(device_str)
+    level_grids: list[Tensor] = []
+    for min_sizes_k, step in zip(min_sizes, steps, strict=True):
+        feature_h = ceil(height / step)
+        feature_w = ceil(width / step)
+        ys = (torch.arange(feature_h, device=device_obj, dtype=torch.float32) + 0.5) * (step / height)
+        xs = (torch.arange(feature_w, device=device_obj, dtype=torch.float32) + 0.5) * (step / width)
+        cy, cx = torch.meshgrid(ys, xs, indexing="ij")
+        centers = torch.stack((cx, cy), dim=-1).reshape(-1, 1, 2)
+
+        sizes = torch.tensor(
+            [[size / width, size / height] for size in min_sizes_k],
+            device=device_obj,
+            dtype=torch.float32,
         )
+        centers = centers.expand(-1, sizes.shape[0], -1)
+        sizes = sizes.unsqueeze(0).expand(centers.shape[0], -1, -1)
+        level_grids.append(torch.cat((centers, sizes), dim=-1).reshape(-1, 4))
 
-        level_grids: list[Tensor] = []
-        for min_sizes_k, step in zip(min_sizes, steps):
-            feature_h = ceil(height / step)
-            feature_w = ceil(width / step)
-            ys = (torch.arange(feature_h, device=device_obj, dtype=torch.float32) + 0.5) * (step / height)
-            xs = (torch.arange(feature_w, device=device_obj, dtype=torch.float32) + 0.5) * (step / width)
-            cy, cx = torch.meshgrid(ys, xs, indexing="ij")
-            centers = torch.stack((cx, cy), dim=-1).reshape(-1, 1, 2)
+    grid = torch.cat(level_grids, dim=0)
+    if clip:
+        grid.clamp_(max=1, min=0)
+    return grid
 
-            sizes = torch.tensor(
-                [[size / width, size / height] for size in min_sizes_k],
-                device=device_obj,
-                dtype=torch.float32,
-            )
-            centers = centers.expand(-1, sizes.shape[0], -1)
-            sizes = sizes.unsqueeze(0).expand(centers.shape[0], -1, -1)
-            level_grids.append(torch.cat((centers, sizes), dim=-1).reshape(-1, 4))
 
-        grid = torch.cat(level_grids, dim=0)
-
-        if clip:
-            grid.clamp_(max=1, min=0)
-
-        # 添加到缓存
-        self._priors_cache[key] = grid
-        self._priors_cache.move_to_end(key)
-
-        # 如果超过缓存大小，丢弃最旧的
-        if len(self._priors_cache) > 10:
-            self._priors_cache.popitem(last=False)
-
-        return grid
+def _make_priors_cache(config: RetinaFaceConfig) -> Any:
+    """创建不持有 RetinaFace 实例引用的按实例 LRU 缓存，避免循环引用滞留 GPU 张量。"""
+    min_sizes = tuple(tuple(sizes) for sizes in config["min_sizes"])
+    steps = tuple(config["steps"])
+    clip = bool(config["clip"])
+    return lru_cache(maxsize=10)(partial(_build_priors_for_config, min_sizes=min_sizes, steps=steps, clip=clip))
 
 
 def _resize_and_pad_images(images: tuple[Tensor, ...] | list[Tensor], output_height: int, output_width: int) -> tuple[Tensor, Tensor]:
@@ -399,20 +386,21 @@ def _resize_and_pad_images(images: tuple[Tensor, ...] | list[Tensor], output_hei
     if any(image.ndim != 3 or image.shape[0] != channels or image.device != device or image.dtype != dtype for image in images):
         raise ValueError("all images must be CHW tensors with matching channels, device, and dtype")
 
-    # 输出张量初始化
-    output = torch.zeros((batch_size, channels, output_height, output_width), device=device, dtype=dtype)
-    scales = torch.zeros((batch_size, 1), device=device, dtype=dtype)
+    # 输出张量初始化：始终以浮点执行双三次缩放，并用 FP32 保存缩放因子，避免 uint8 截断为 0。
+    work_dtype = dtype if images[0].is_floating_point() else torch.float32
+    output = torch.zeros((batch_size, channels, output_height, output_width), device=device, dtype=work_dtype)
+    scales = torch.zeros((batch_size, 1), device=device, dtype=torch.float32)
 
     for index, image in enumerate(images):
         height, width = image.shape[-2:]
         scale = min(output_height / height, output_width / width)
         scales[index] = scale
 
-        new_height = int(height * scale)
-        new_width = int(width * scale)
+        new_height = max(1, int(height * scale))
+        new_width = max(1, int(width * scale))
 
         resized_image = F.interpolate(
-            image.unsqueeze(0),
+            image.to(dtype=work_dtype).unsqueeze(0),
             size=(new_height, new_width),
             mode="bicubic",
             align_corners=False,

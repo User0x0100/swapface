@@ -8,10 +8,11 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import socket
+import stat
 import threading
-import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +56,7 @@ class RunLock:
     """避免两个训练进程同时写同一个 run。"""
 
     def __init__(self, paths: RunPaths):
+        self.paths = paths
         self.path = paths.root / ".run.lock"
         self._file: Any | None = None
         self._writers: list[threading.Thread] = []
@@ -71,6 +73,7 @@ class RunLock:
             lock_file.truncate()
             lock_file.write(f"pid={os.getpid()} hostname={socket.gethostname()}\n")
             lock_file.flush()
+            _recover_config_update(self.paths)
         except BaseException:
             lock_file.close()
             raise
@@ -116,18 +119,39 @@ class RunLock:
             self._release_after_writers(lock_file, [])
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
+def checkpoint_filename(step: int) -> str:
+    return f"step_{step:09d}.pth"
+
+
+def _atomic_write_text(path: Path, content: str, *, private: bool = False) -> None:
+    if private:
+        mode = 0o600
+    else:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            mode = None
+        else:
+            mode = info.st_mode & 0o777 if stat.S_ISREG(info.st_mode) else None
+
+    # 新文件交给内核应用 umask，避免在多线程训练中修改进程级 umask。
+    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(12)}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
     try:
-        temporary.write_text(content, encoding="utf-8")
-        temporary.replace(path)
-    except OSError:
-        temporary.unlink(missing_ok=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
         raise
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
-    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+def atomic_write_json(path: Path, data: Any, *, private: bool = False) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", private=private)
 
 
 def config_sha256(config: dict[str, Any]) -> str:
@@ -173,7 +197,7 @@ def create_run(
         for directory in (paths.checkpoints, paths.samples, paths.tensorboard):
             directory.mkdir()
         source_path = Path(source_config).resolve()
-        paths.config.write_bytes(source_path.read_bytes())
+        shutil.copyfile(source_path, paths.config)
         atomic_write_json(
             paths.resolved_config,
             {"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": resolved_config},
@@ -225,25 +249,35 @@ def update_metadata(paths: RunPaths, **changes: Any) -> None:
     atomic_write_json(paths.metadata, metadata)
 
 
-def update_run_train_options(paths: RunPaths, config: dict[str, Any], updates: dict[str, str | bool]) -> None:
-    """Persist explicitly overridden resume options without rewriting an existing checkpoint."""
-    source = paths.config.read_text(encoding="utf-8")
-    section = re.search(r"(?m)^\[train\][^\n]*\n", source)
-    if section is None:
-        raise ValueError(f"训练配置缺少 [train]：{paths.config}")
-    tail = source[section.end():]
-    next_section = re.search(r"(?m)^\s*\[[^\n]+\]", tail)
-    end = section.end() + next_section.start() if next_section else len(source)
-    body = source[section.end():end]
-    for key, value in updates.items():
-        literal = ("true" if value else "false") if isinstance(value, bool) else json.dumps(value, ensure_ascii=False)
-        pattern = re.compile(rf"(?m)^([ \t]*{re.escape(key)}[ \t]*=[ \t]*)[^\r\n]*")
-        body, count = pattern.subn(lambda match: match[1] + literal, body, count=1)
-        if not count:
-            body += ("" if body.endswith("\n") else "\n") + f"{key} = {literal}\n"
-    updated_source = source[:section.end()] + body + source[end:]
-    tomllib.loads(updated_source)  # Verify the edited source remains valid TOML.
+def _sync_directory(root: Path) -> None:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
+
+def _recover_config_update(paths: RunPaths) -> None:
+    """仅在持有 RunLock 时恢复。metadata 的哈希决定更新是否已提交。"""
+    journal = paths.root / ".config.rollback.json"
+    if not journal.exists():
+        return
+    pending = read_json(journal)
+    committed = load_metadata(paths)["config_sha256"]
+    current = read_json(paths.resolved_config)
+    if current["format_version"] != RESOLVED_CONFIG_FORMAT_VERSION:
+        raise ValueError(f"不支持的 resolved config：{paths.resolved_config}")
+    actual = config_sha256(current["config"])
+    if actual != committed:
+        if actual != pending["new_hash"] or config_sha256(pending["previous"]) != committed:
+            raise ValueError(f"run 的 resolved config 已被修改：{paths.resolved_config}")
+        atomic_write_json(paths.resolved_config, {"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": pending["previous"]})
+    _sync_directory(paths.root)
+    journal.unlink()
+
+
+def update_run_train_options(paths: RunPaths, config: dict[str, Any], updates: dict[str, str | bool]) -> None:
+    """Persist explicitly overridden resume options into metadata & resolved config without mutating frozen config.toml."""
     metadata = load_metadata(paths)
     old_hash = metadata["config_sha256"]
     new_hash = config_sha256(config)
@@ -252,9 +286,20 @@ def update_run_train_options(paths: RunPaths, config: dict[str, Any], updates: d
     history = metadata.get("prior_config_sha256", [])
     if old_hash not in history:
         history = [*history, old_hash]
-    _atomic_write_text(paths.config, updated_source)
-    atomic_write_json(paths.resolved_config, {"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": config})
-    update_metadata(paths, config_sha256=new_hash, prior_config_sha256=history)
+    overrides = dict(metadata.get("train_overrides", {}))
+    overrides.update(updates)
+    journal = paths.root / ".config.rollback.json"
+    atomic_write_json(journal, {"previous": load_resolved_config(paths), "new_hash": new_hash}, private=True)
+    _sync_directory(paths.root)
+    try:
+        atomic_write_json(paths.resolved_config, {"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": config})
+        _sync_directory(paths.root)
+        update_metadata(paths, config_sha256=new_hash, prior_config_sha256=history, train_overrides=overrides)
+    except BaseException:
+        _recover_config_update(paths)
+        raise
+    _sync_directory(paths.root)
+    journal.unlink()
 
 
 def write_latest(paths: RunPaths, checkpoint: Path) -> None:
@@ -326,7 +371,7 @@ def recovery_destination(paths: RunPaths, step: int) -> Path:
     newest = _newest_checkpoint(paths)
     if newest is not None and checkpoint_step_from_name(newest.name) > step:
         raise ValueError(f"recovery checkpoint is older than existing {newest.name}")
-    return paths.checkpoints / f"step_{step:09d}.pth"
+    return paths.checkpoints / checkpoint_filename(step)
 
 
 def resolve_branch_target(target: str | os.PathLike[str]) -> Path:
@@ -371,5 +416,5 @@ def resolve_resume_target(target: str | os.PathLike[str]) -> tuple[RunPaths, Pat
         if latest_step > newest_step or (latest_step == newest_step and latest_name != newest.name):
             raise FileNotFoundError(f"latest checkpoint 不存在：{paths.checkpoints / latest_name}")
     if requested != paths.root and requested != newest:
-        raise ValueError(f"--resume 只能继续 latest checkpoint：{newest.name}；历史 checkpoint 请使用 --branch-from")
+        raise ValueError(f"resume 只能继续 latest checkpoint：{newest.name}；历史 checkpoint 请使用 branch --from")
     return paths, newest
