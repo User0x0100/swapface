@@ -31,6 +31,10 @@ min_lr_ratio = 0.1
 [identity]
 provider = "BLENDFACE"
 
+# 全部 Generator/HQ 共用的 RGB 损失区域；full 为默认，face 仅监督可见面部。
+# [loss.region]
+# mode = "face"
+
 [loss.reconstruction]
 # 普通 Generator 的 L1/VGG 作用范围；HQ 模式始终使用全部样本。
 scope = "same"
@@ -152,6 +156,17 @@ max_ch = 512
 # Decoder 从 Bottleneck 向外：0=64,1=128,2=256,3=512。
 skip_mode = "cat"  # "cat" 或 "add"
 skip_layers = [0,1,2,3,4,5]
+
+# [generator]
+# type = "dfm"
+# img_resolution = 128
+# id_dim = 512
+# bottleneck_resolution = 8
+# bottleneck_channels = 64
+# bottleneck_dim = 1024
+# base_ch = 64
+# max_ch = 256
+# DFM 不使用跨瓶颈 skip；切换后需新建训练，判别器分辨率同步为 128。
 
 # [generator]
 # type = "stylegan2"

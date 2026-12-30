@@ -32,8 +32,12 @@ def config(checkpoint):
     return raw
 
 
-def make_base(path):
-    model = Generator(img_resolution=16, latent_resolution=4, base_ch=4, max_ch=8, num_latent=1)
+def make_base(path, generator_type="inswapper"):
+    if generator_type == "dfm":
+        model = Generator(type="dfm", img_resolution=16, bottleneck_resolution=4,
+                          bottleneck_channels=4, bottleneck_dim=16, base_ch=4, max_ch=8)
+    else:
+        model = Generator(img_resolution=16, latent_resolution=4, base_ch=4, max_ch=8, num_latent=1)
     torch.save({"version": CHECKPOINT_VERSION, "step": 1, "face_alignment": "ffhq",
                 "net_g": {"network_cfg": model.network_cfg, "state_dict": model.state_dict()},
                 "identity_encoders": {"generator": "BLENDFACE"}}, path)
@@ -128,12 +132,26 @@ class SyntheticLoader:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required by Trainer")
-def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("generator_type", ["inswapper", "dfm"])
+@pytest.mark.parametrize("region_mode", ["full", "face"])
+def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch, generator_type, region_mode):
     monkeypatch.setattr("swapface.train.IDEncoder", SyntheticEncoder)
     monkeypatch.setattr("losses.identity.IDEncoder", SyntheticEncoder)
     monkeypatch.setattr("swapface.train.TrainingDataLoader", SyntheticLoader)
+
+    class Parser(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.register_buffer("face_part_indices", torch.tensor([1]))
+
+        def predict_labels(self, x):
+            labels = torch.zeros((len(x), *x.shape[-2:]), dtype=torch.long, device=x.device)
+            labels[:, 4:-4, 4:-4] = 1
+            return labels
+
+    monkeypatch.setattr("swapface.train.FaceMasker", Parser)
     base_path = tmp_path / "base.pth"
-    base = make_base(base_path)
+    base = make_base(base_path, generator_type)
     class SyntheticVGG(nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
@@ -144,6 +162,7 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
 
     monkeypatch.setattr("swapface.train.VGGPerceptualLoss", SyntheticVGG)
     raw = config(base_path)
+    raw["loss"]["region"] = {"mode": region_mode}
     raw["data"]["sampling"]["same_prob"] = 0.0
     raw["loss"]["vgg"]["enable"] = True
     raw["loss"]["l1"]["gaussian_blur"] = 8
@@ -154,6 +173,7 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
     try:
         assert trainer.loss_resolution == 16 and trainer.img_resolution == 32
         assert trainer.reconstruction_scope == "all"
+        assert trainer.loss_region_face == (region_mode == "face")
         before = copy.deepcopy(trainer.net_g.state_dict())
         frozen = trainer.frozen_inswapper
         assert not frozen.training and all(not p.requires_grad for p in frozen.parameters())
@@ -197,9 +217,9 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch):
         resumed.close_logs()
 
 
-    # 新的 InSwapper 可作为新的训练输入来源，HQ 权重完整继承，无原模型绑定。
+    # 可跨 InSwapper/DFM 更换训练输入来源，HQ 权重完整继承。
     another_base = tmp_path / "another-base.pth"
-    make_base(another_base)
+    make_base(another_base, "dfm" if generator_type == "inswapper" else "inswapper")
     branched_config = resolve_train_config(config(another_base))
     branched_dir = tmp_path / "branched"
     branched_dir.mkdir()

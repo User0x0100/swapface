@@ -384,7 +384,20 @@ class _DALITrainingDataLoader:
         self._source_ffhq_grid = make_ffhq_to_arcface_112_grid(img_resolution, batch_size, device) if self.identity_mode != "direct" else None
 
     def next(self) -> TrainingBatch:
-        data = self._iterator.next()[0]
+        try:
+            data = self._iterator.next()[0]
+        except OSError:
+            raise
+        except Exception as error:
+            # DALI's parallel external_source wraps worker failures in Exception.
+            # Restore the I/O contract at the backend boundary, retaining the
+            # original worker traceback and cause. GPU/decoder errors remain errors.
+            cause = error.__cause__
+            while cause is not None:
+                if isinstance(cause, OSError):
+                    raise OSError(f"DALI 训练数据读取失败：{cause}") from error
+                cause = cause.__cause__
+            raise
         identity = resolve_source_identity_faces(
             self.identity_mode,
             data["src"],

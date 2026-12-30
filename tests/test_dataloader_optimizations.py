@@ -192,3 +192,51 @@ print(batches)
     result = subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=Path(__file__).parents[1],
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+def test_dali_face_region_lookahead_preserves_live_batch_storage(tmp_path):
+    from swapface.train import Trainer
+
+    require_dali()
+    for i, value in enumerate((20, 80, 160, 220)):
+        Image.new("RGB", (32, 32), (value, value, value)).save(tmp_path / f"{i}.png")
+    loader = TrainingDataLoader(batch_size=2, device=torch.device("cuda"), img_resolution=32,
+                                src=[tmp_path], dst=[tmp_path], **config())
+
+    class Parser(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("face_part_indices", torch.tensor([1]))
+            self.calls = 0
+
+        def predict_labels(self, x):
+            self.calls += 1
+            labels = torch.zeros((len(x), *x.shape[-2:]), device=x.device, dtype=torch.long)
+            labels[:, 8:24, 8:24] = 1
+            if self.calls == 2:
+                labels[0].zero_()
+            return labels
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.loss_region_face = True
+    trainer.device = torch.device("cuda")
+    trainer.dataset = loader
+    trainer.face_parser = Parser().cuda()
+    trainer.occlusion = None
+    trainer.parsing_exclusion_indices = None
+    trainer.enable_mask_loss = False
+    first = trainer._next_training_batch()
+    snapshot = [x.clone() for x in first.training_batch]
+    second = trainer._next_training_batch()
+    third = trainer._next_training_batch()
+    assert trainer._region_rejected == 1
+    for actual, expected in zip(first.training_batch, snapshot, strict=True):
+        torch.testing.assert_close(actual, expected)
+    for batch in (first, second, third):
+        assert batch.src.shape[0] == 2
+        torch.testing.assert_close(batch.dst, batch.canonical)
+        assert (batch.region_mask.flatten(1).mean(1) >= .01).all()
+        torch.testing.assert_close(batch.identity_faces, ffhq_to_arcface_112(batch.src,
+                                  make_ffhq_to_arcface_112_grid(32, 2, torch.device("cuda"))))
+    trainer._close_region_prefetch()

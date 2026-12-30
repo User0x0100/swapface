@@ -311,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_hq, device="cpu", device_help="独立 HQRefiner 导出设备（默认 cpu，可指定 cuda 或 cuda:0）")
     p_hq.set_defaults(file_prefix="hq-refiner")
 
-    # ── split 子命令：InSwapper / StyleGAN2 均使用身份参数预计算 ──
+    # ── split 子命令：InSwapper / DFM / StyleGAN2 均使用身份参数预计算 ──
     p_split = sub.add_parser("split", help="分离导出服务端身份映射和客户端 Generator")
     p_split.add_argument("--checkpoint", required=True, metavar="PATH", help="当前 train.py 保存的检查点路径（.pth）")
     p_split.add_argument("--hq", "--hq-checkpoint", dest="hq_checkpoint", metavar="PATH", help="可选 HQRefiner checkpoint，合并到 client ONNX")

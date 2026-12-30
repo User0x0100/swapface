@@ -7,6 +7,7 @@
 import math
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal, overload
 
 import torch
 import torch.nn.functional as F
@@ -81,16 +82,26 @@ class OcclusionAugmentor:
             self.assets = torch.stack(images).to(device=device, dtype=torch.float16 if device.type == "cuda" else torch.float32).div_(255)
             self.assets[:, :3].mul_(self.assets[:, 3:4])
 
+    @overload
+    def apply(self, dst: Tensor, *, return_visibility: Literal[False] = False) -> tuple[Tensor, Tensor]: ...
+
+    @overload
+    def apply(self, dst: Tensor, *, return_visibility: Literal[True]) -> tuple[Tensor, Tensor, Tensor]: ...
+
     @torch.no_grad()
-    def apply(self, dst: Tensor) -> tuple[Tensor, Tensor]:
-        """返回带遮挡 dst，以及 ID 梯度门控 (B,1,H,W)。非遮挡样本门控恒为 1。"""
+    def apply(self, dst: Tensor, *, return_visibility: bool = False) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+        """Return augmented RGB and legacy soft ID gate; optionally strict visibility.
+
+        The third tensor is computed before smoothing, so opaque pixels next
+        to visible pixels remain exactly zero.
+        """
         batch, _, height, width = dst.shape
         # 在 CPU 上决定变长索引，避免 GPU nonzero() 强制同步整个 CUDA 流。
         selected_cpu = (torch.rand(batch, device="cpu") < self.probability).nonzero().flatten()
         gate = torch.ones((batch, 1, height, width), device=dst.device, dtype=dst.dtype)
         count = selected_cpu.numel()
         if count == 0:
-            return dst, gate
+            return (dst, gate, gate) if return_visibility else (dst, gate)
 
         # Async H2D avoids synchronizing the entire training stream for a few indices.
         selected = selected_cpu.pin_memory().to(dst.device, non_blocking=True) if dst.is_cuda else selected_cpu
@@ -138,6 +149,7 @@ class OcclusionAugmentor:
         visible_224 = self.mask_model(faces_224)
         visible = F.interpolate(visible_224.float(), size=(height, width), mode="bilinear", align_corners=False).clamp(0, 1)
         allowed = visible * (1 - alpha.float())
+        strict_visibility = gate.float().index_copy(0, selected, allowed) if return_visibility else None
         allowed = F.avg_pool2d(allowed, kernel_size=3, stride=1, padding=1).to(dst.dtype)
         gate = gate.index_copy(0, selected, allowed)
-        return result, gate
+        return (result, gate, strict_visibility) if strict_visibility is not None else (result, gate)

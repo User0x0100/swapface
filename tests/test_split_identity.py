@@ -1,7 +1,7 @@
 """Split identity export regression: pytest -q tests/test_split_identity.py.
 
 No model downloads: a tiny fake encoder exercises the real checkpoint/export
-pair and ONNX Runtime evaluation for both Coarse architectures.
+pair and ONNX Runtime evaluation for all Generator architectures.
 """
 from __future__ import annotations
 
@@ -27,6 +27,13 @@ from swapface.split_export import _pair_identity, export_split
 from swapface.split_identity import build_split_models
 
 
+def _ort_session(path: Path) -> ort.InferenceSession:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+
 class FakeEncoder(nn.Module):
     def __init__(self, provider: IDEncoderProvider | None = None) -> None:
         super().__init__()
@@ -40,6 +47,8 @@ def _generator(generator_type: str) -> Generator:
     common = {"img_resolution": 16, "id_dim": 512, "type": generator_type}
     if generator_type == "inswapper":
         common.update(latent_resolution=4, num_latent=2, base_ch=4, max_ch=8, skip_mode="cat", skip_layers=[0, 1])
+    elif generator_type == "dfm":
+        common.update(bottleneck_resolution=4, bottleneck_channels=4, bottleneck_dim=16, base_ch=4, max_ch=8)
     else:
         common.update(w_dim=32, mapping_layers=1, start_resolution=4, channels=[8, 16])
     model = Generator(**common).eval()
@@ -59,7 +68,8 @@ def _run_pair(generator_type: str, root: Path) -> None:
     server, client = build_split_models(model, encoder)
     assert server.projection.generator_type == client.generator_type == generator_type
     assert server.projection.condition_width == client.condition_width
-    assert not any(isinstance(module, nn.Linear) for module in client.modules())
+    if generator_type != "dfm":
+        assert not any(isinstance(module, nn.Linear) for module in client.modules())
     if generator_type == "inswapper":
         assert len(server.projection.mapping.linears) == len(model.core.latent_space.layers) * 2
         assert not any("w_space_map" in key for key in client.state_dict())
@@ -68,6 +78,15 @@ def _run_pair(generator_type: str, root: Path) -> None:
             w = model.core.w_space_map(identity_probe)
             expected = torch.cat([linear(w) for linear in server.projection.mapping.linears], dim=1)
             torch.testing.assert_close(server.projection(identity_probe), expected)
+    elif generator_type == "dfm":
+        assert server.projection.condition_width == 4 * 4 * 4
+        assert set(name for name, module in client.named_modules() if isinstance(module, nn.Linear)) == {
+            "core.bottleneck.to_attributes.0", "core.bottleneck.from_attributes"
+        }
+        assert not any("identity_projection" in key or "to_seed" in key or "mapping" in key for key in client.state_dict())
+        identity_probe = torch.randn(2, 512)
+        with torch.inference_mode():
+            torch.testing.assert_close(server.projection(identity_probe), model.core.identity_projection(identity_probe))
     else:
         assert len(server.projection.mapping.modulations) == 2 + len(model.core.generator.stages) * 3
     assert not any(
@@ -158,8 +177,8 @@ def _run_pair(generator_type: str, root: Path) -> None:
                 config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 256 << 20)
                 assert builder.build_serialized_network(network, config) is not None
 
-    ort_server = ort.InferenceSession(str(server_path), providers=["CPUExecutionProvider"])
-    ort_client = ort.InferenceSession(str(client_path), providers=["CPUExecutionProvider"])
+    ort_server = _ort_session(server_path)
+    ort_client = _ort_session(client_path)
     source = torch.randn(1, 3, 112, 112).clamp(-1, 1)
     target = torch.randn(1, 3, 16, 16).clamp(-1, 1)
     with torch.inference_mode():
@@ -198,8 +217,8 @@ def _test_nchw_pair(root: Path, generator_type: str) -> None:
     assert client_meta["artifacts"]["client"]["onnx"] == client_path.name
     assert client_meta["artifacts"]["server"]["onnx"] == server_path.name
     assert client_meta["layout"] == "NCHW" and client_meta["batch_size"] == 2
-    ort_server = ort.InferenceSession(str(server_path), providers=["CPUExecutionProvider"])
-    ort_client = ort.InferenceSession(str(client_path), providers=["CPUExecutionProvider"])
+    ort_server = _ort_session(server_path)
+    ort_client = _ort_session(client_path)
     condition = ort_server.run(None, {"faces": torch.rand(2, 3, 112, 112).numpy()})[0]
     result = ort_client.run(None, {"faces": torch.rand(2, 3, 16, 16).numpy(), "identity_condition": condition})[0]
     assert result.shape == (2, 3, 16, 16)
@@ -288,11 +307,11 @@ def main() -> None:
     _test_pair_identity()
     with TemporaryDirectory(prefix="swapface-split-test-") as tmp:
         _test_failure_cleanup(Path(tmp))
-        for generator_type in ("inswapper", "stylegan2"):
+        for generator_type in ("inswapper", "stylegan2", "dfm"):
             print(f"Testing split export: {generator_type}", flush=True)
             _run_pair(generator_type, Path(tmp))
             _test_nchw_pair(Path(tmp), generator_type)
-    print("PASS: split InSwapper/StyleGAN2 model parity, ONNX export, and ORT execution")
+    print("PASS: split InSwapper/StyleGAN2/DFM model parity, ONNX export, and ORT execution")
 
 
 def test_split_identity() -> None:

@@ -43,6 +43,7 @@ class SchedulerType(StrEnum):
 
 class GeneratorType(StrEnum):
     INSWAPPER = "inswapper"
+    DFM = "dfm"
     STYLEGAN2 = "stylegan2"
 
 

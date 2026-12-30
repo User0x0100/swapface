@@ -131,6 +131,8 @@ DEFAULT_TRAIN_CONFIG_PATH = PROJECT_ROOT / "experiments" / "train.toml"
 DEFAULT_RUNS_ROOT = PROJECT_ROOT / "experiments" / "runs"
 MAX_AMP_OVERFLOW_RETRIES = 16
 DEFAULT_EMA_DECAY = 0.999
+MIN_FACE_REGION_COVERAGE = 0.01
+MAX_EMPTY_REGION_BATCHES = 16
 _LOG = logging.getLogger(__name__)
 
 
@@ -146,10 +148,33 @@ class StepBatch(NamedTuple):
     gate: Tensor | None
     weights: Tensor | None
     mask_teacher: Tensor | None
+    region_mask: Tensor | None = None
 
     @property
     def training_batch(self) -> TrainingBatch:
         return TrainingBatch(self.src, self.dst, self.canonical, self.theta_restore, self.same_mask, self.identity_faces)
+
+
+class FaceRegionBatchError(RuntimeError):
+    """A usable training batch could not be assembled before a model update."""
+
+
+class RegionCandidate(NamedTuple):
+    batch: StepBatch
+    valid: Tensor  # CPU; CUDA producer copies to pinned storage asynchronously.
+    ready: torch.cuda.Event | None
+    external_inputs: tuple[Tensor, ...] = ()  # Hold DLPack owners until producer completion.
+
+
+def _slice_step_batch(batch: StepBatch, start: int, end: int | None = None) -> StepBatch:
+    return StepBatch(*(item[start:end] if item is not None else None for item in batch))
+
+
+def _join_step_batches(parts: list[StepBatch]) -> StepBatch:
+    if len(parts) == 1:
+        return parts[0]
+    return StepBatch(*(torch.cat(values, dim=0) if values[0] is not None else None
+                       for values in zip(*parts, strict=True)))
 
 
 @dataclass(slots=True)
@@ -168,6 +193,7 @@ class LossContext:
     mask_logits: Tensor | None = None
     mask_teacher: Tensor | None = None
     hq_input: Tensor | None = None
+    region_mask: Tensor | None = None
 
 
 def _configure_training_runtime() -> None:
@@ -220,6 +246,26 @@ def _reduce_reconstruction_loss(rec_per_sample: Tensor, same_mask: Tensor, scope
         same_weight = same_mask.to(dtype=rec_per_sample.dtype)
         return (rec_per_sample * same_weight).sum() / same_weight.sum().clamp_min(1.0)
     raise ValueError(f"reconstruction_scope 无效：{scope!r}")
+
+
+def _compose_loss_region(image: Tensor, reference: Tensor, mask: Tensor | None) -> Tensor:
+    """Only the selected output pixels are variables of the downstream loss."""
+    if mask is None:
+        return image
+    reference = reference.detach().float()
+    mask = mask.detach().float()
+    # Mask before all resampling and frozen networks. Keep exact context even
+    # when an untrained, unconstrained background contains nonfinite values.
+    return torch.lerp(reference, torch.where(mask > 0, image.float(), reference), mask)
+
+
+def _region_spatial_mean(loss: Tensor, mask: Tensor | None) -> Tensor:
+    """Reduce an already spatially weighted RGB loss, normalized by mask area."""
+    result = loss.flatten(1).mean(dim=1)
+    if mask is not None:
+        area = mask.detach().float().flatten(1).sum(dim=1)
+        result = result / (torch.where(area > 0, area, 1.0) / mask[0].numel())
+    return result
 
 
 class Trainer:
@@ -391,12 +437,12 @@ class Trainer:
         if self.hq_training:
             assert hq_cfg is not None and hq_model_cfg is not None
             base, provider, _ = load_generator(hq_cfg["inswapper_checkpoint"])
-            if base.type != "inswapper":
-                raise ValueError("hq.inswapper_checkpoint must contain InSwapper")
+            if base.type not in ("inswapper", "dfm"):
+                raise ValueError("hq.inswapper_checkpoint must contain InSwapper or DFM")
             if base.img_resolution != hq_cfg["input_resolution"]:
-                raise ValueError("InSwapper output resolution must match HQRefiner input_resolution")
+                raise ValueError("Base generator output resolution must match HQRefiner input_resolution")
             if base.face_alignment != self.face_alignment:
-                raise ValueError("InSwapper alignment must match data.alignment")
+                raise ValueError("Base generator alignment must match data.alignment")
             self.frozen_inswapper = base.to(self.device).eval().requires_grad_(False)
             self.generator_id_encoder_provider = provider
             self.net_g: torch.nn.Module = HQRefiner(**hq_model_cfg).to(self.device).train()
@@ -539,8 +585,9 @@ class Trainer:
         if self.enable_vgg_loss:
             self.vgg_loss = VGGPerceptualLoss(layer_weights=loss_cfg["vgg"]["weights"], reduction="none").to(self.device)
 
+        self.loss_region_face = loss_cfg.get("region", {}).get("mode", "full") == "face"
         self.face_parser: FaceMasker | None = None
-        if self.excluded_parsing_labels or self.enable_mask_loss:
+        if self.excluded_parsing_labels or self.enable_mask_loss or self.loss_region_face:
             self.face_parser = FaceMasker(mode="parsing").to(self.device)
         self.parsing_exclusion_indices = torch.tensor(self.excluded_parsing_labels, device=self.device, dtype=torch.long) if self.excluded_parsing_labels else None
 
@@ -646,6 +693,7 @@ class Trainer:
 
     def close_logs(self) -> bool:
         try:
+            self._close_region_prefetch()
             self._write_ready_logs(wait=True)
         finally:
             complete = self.io.close()
@@ -675,14 +723,17 @@ class Trainer:
     def _is_r1_step(self) -> bool:
         return self.enable_r1_loss and not isinstance(self.net_d, UNetDiscriminatorSN) and self.completed_step % self.r1_reg_step == 0
 
-    def _discriminator_loss(self, fake: Tensor, real: Tensor) -> Tensor:
+    def _discriminator_loss(self, fake: Tensor, real: Tensor, region_mask: Tensor | None = None) -> Tensor:
+        fake = _compose_loss_region(fake.detach(), real, region_mask)
         if self._is_r1_step():
             r1_bf16 = torch.version.hip is not None and self.amp_dtype == torch.bfloat16 and isinstance(self.net_d, FIRMinibatchStdDiscriminator)
             with autocast(device_type="cuda", dtype=torch.bfloat16, enabled=r1_bf16):
                 fake_score = self.net_d(fake.detach().float())
                 real_img = real.detach().float().requires_grad_(True)
                 r1_discriminator = self.r1_matmul_discriminator if self.r1_matmul_discriminator is not None else self.net_d
-                real_score = r1_discriminator(real_img)
+                # Differentiate w.r.t. the original real image, not its already
+                # composited value, so R1 has the identical spatial support.
+                real_score = r1_discriminator(_compose_loss_region(real_img, real_img, region_mask))
                 adv = self.d_loss(fake_score, real_score)
                 r1_raw = r1_reg_loss(real_score, real_img, gamma=self.r1_gamma)
                 r1 = r1_raw * self.r1_reg_step
@@ -698,7 +749,7 @@ class Trainer:
         self.log("d_loss", adv)
         return total
 
-    def _update_discriminator(self, fake: Tensor, real: Tensor) -> None:
+    def _update_discriminator(self, fake: Tensor, real: Tensor, region_mask: Tensor | None = None) -> None:
         use_native_conv = (
             torch.version.hip is not None
             and isinstance(self.net_d, FIRMinibatchStdDiscriminator)
@@ -708,7 +759,8 @@ class Trainer:
         with backend:
             for _ in range(MAX_AMP_OVERFLOW_RETRIES):
                 self.optim_d.zero_grad(set_to_none=True)
-                loss = self._discriminator_loss(fake, real)
+                loss = (self._discriminator_loss(fake, real) if region_mask is None
+                        else self._discriminator_loss(fake, real, region_mask))
                 if _scaled_backward_step(loss, self.optim_d, self.scaler_d):
                     return
         raise FloatingPointError("Discriminator FP16 overflow retries exhausted")
@@ -746,13 +798,44 @@ class Trainer:
         return NF.interpolate(image.float().clamp(-1.0, 1.0), size=hq_input.shape[-2:], mode="area")
 
     @staticmethod
-    def _hq_range_loss(image: Tensor) -> Tensor:
-        return (image.float().abs() - 1.0).clamp_min(0.0).mean()
+    def _hq_range_loss(image: Tensor, region_mask: Tensor | None = None) -> Tensor:
+        if region_mask is None:
+            return (image.float().abs() - 1.0).clamp_min(0.0).mean()
+        mask = region_mask.detach().float()
+        visible = torch.where(mask > 0, image.float(), 0.0)
+        return _region_spatial_mean((visible.abs() - 1.0).clamp_min(0.0) * mask, mask).mean()
+
+    @staticmethod
+    def _hq_region_reference(hq_input: Tensor, target: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
+        """Same detached high-resolution background in both low-res comparisons."""
+        size = hq_input.shape[-2:]
+        mask = mask.detach().float()
+        low_mask = NF.interpolate(mask, size=size, mode="area")
+        context = NF.interpolate((1 - mask) * target.detach().float(), size=size, mode="area")
+        return hq_input.detach().float().clamp(-1, 1) * low_mask + context, low_mask
+
+    def _reconstruction_inputs(self, image: Tensor, ctx: LossContext) -> tuple[Tensor, Tensor, Tensor | None]:
+        if ctx.hq_input is None:
+            return _compose_loss_region(image, ctx.target, ctx.region_mask), ctx.target, ctx.region_mask
+        if ctx.region_mask is None:
+            return self._hq_downsample(image, ctx.hq_input), self._clamped_display(ctx.hq_input), None
+        reference, mask = self._hq_region_reference(ctx.hq_input, ctx.target, ctx.region_mask)
+        # Compose at HQ resolution BEFORE area resampling. Both reference and
+        # prediction use the same background contribution, including partial cells.
+        comparison = self._hq_downsample(
+            _compose_loss_region(image.float().clamp(-1, 1), ctx.target, ctx.region_mask), ctx.hq_input)
+        return comparison, reference, mask
 
     @torch.no_grad()
-    def _reference_identity(self, id_vectors: Tensor, identity_faces: Tensor, hq_input: Tensor | None, theta_restore: Tensor | None) -> Tensor:
+    def _reference_identity(self, id_vectors: Tensor, identity_faces: Tensor, hq_input: Tensor | None, theta_restore: Tensor | None,
+                            *, target: Tensor | None = None, region_mask: Tensor | None = None) -> Tensor:
         if hq_input is not None:
-            faces = self.prepare_identity_encoder_faces(self._clamped_display(hq_input), theta_restore)
+            reference = self._clamped_display(hq_input)
+            if region_mask is not None:
+                if target is None:
+                    raise ValueError("HQ masked identity requires target context")
+                reference, _ = self._hq_region_reference(hq_input, target, region_mask)
+            faces = self.prepare_identity_encoder_faces(reference, theta_restore)
             # Clone compiled output so a second call to identity_embeddings_forward in the same step
             # cannot overwrite CUDA-graph static output buffers.
             return self.identity_embeddings_forward(faces).detach().clone()
@@ -762,7 +845,8 @@ class Trainer:
 
     # ── 生成器各损失项的单一真相源（训练与梯度热力图共用） ────────────────────
     def _compute_id_loss(self, image: Tensor, ctx: LossContext, *, log_threshold: bool = False) -> Tensor:
-        gated = gate_identity_gradient(image.float().clamp(-1.0, 1.0) if ctx.hq_input is not None else image, ctx.id_gate)
+        visible = image.float().clamp(-1.0, 1.0) if ctx.hq_input is not None else image
+        gated = gate_identity_gradient(_compose_loss_region(visible, ctx.target, ctx.region_mask), ctx.id_gate)
         theta = ctx.theta_restore if self.geometry_augmentation_enabled else None
         identity_output = self.identity_embeddings_forward(self.prepare_identity_encoder_faces(gated, theta))
         if log_threshold and self.id_loss.min_similarity is not None and (self.completed_step + 1) % self.log_interval == 0:
@@ -779,10 +863,8 @@ class Trainer:
         comparison: Tensor | None = None,
         reference: Tensor | None = None,
     ) -> Tensor:
-        if comparison is None:
-            comparison = self._hq_downsample(image, ctx.hq_input)
-        if reference is None:
-            reference = self._clamped_display(ctx.hq_input) if ctx.hq_input is not None else ctx.target
+        if comparison is None or reference is None:
+            comparison, reference, _ = self._reconstruction_inputs(image, ctx)
         return _reduce_reconstruction_loss(self.vgg_loss_forward(comparison, reference), ctx.same_mask, self.reconstruction_scope)
 
     def _compute_l1_loss(
@@ -792,12 +874,11 @@ class Trainer:
         *,
         comparison: Tensor | None = None,
         reference: Tensor | None = None,
+        comparison_mask: Tensor | None = None,
     ) -> Tensor:
-        if comparison is None:
-            comparison = self._hq_downsample(image, ctx.hq_input)
-        if reference is None:
-            reference = self._clamped_display(ctx.hq_input) if ctx.hq_input is not None else ctx.target
-        return _reduce_reconstruction_loss(self.l1_loss(comparison, reference).flatten(1).mean(dim=1), ctx.same_mask, self.reconstruction_scope)
+        if comparison is None or reference is None:
+            comparison, reference, comparison_mask = self._reconstruction_inputs(image, ctx)
+        return _reduce_reconstruction_loss(_region_spatial_mean(self.l1_loss(comparison, reference), comparison_mask), ctx.same_mask, self.reconstruction_scope)
 
     def _compute_smirk_loss(self, restored: Tensor, ctx: LossContext, *, eager: bool = False) -> dict[str, Tensor]:
         fn = self.smirk_loss.forward_components if eager else self.smirk_loss_forward
@@ -819,6 +900,7 @@ class Trainer:
         mask_teacher: Tensor | None = None,
         *,
         hq_input: Tensor | None = None,
+        region_mask: Tensor | None = None,
     ) -> Tensor:
         ctx = LossContext(
             target=target,
@@ -833,11 +915,13 @@ class Trainer:
             mask_logits=mask_logits,
             mask_teacher=mask_teacher,
             hq_input=hq_input,
+            region_mask=region_mask,
         )
+        supervised = _compose_loss_region(fake, ctx.target, ctx.region_mask)
         if self.enable_wfm_loss:
-            score, fake_features = self.train_d(fake, False, True)
+            score, fake_features = self.train_d(supervised, False, True)
         else:
-            score = self.train_d(fake)
+            score = self.train_d(supervised)
         total = self.gan_loss(score)
         self.log("gan_loss", total)
 
@@ -862,7 +946,7 @@ class Trainer:
         total = total + id_loss
 
         if self._has_geometry_loss():
-            restored = self._restore_for_geometry_loss(fake, tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
+            restored = self._restore_for_geometry_loss(supervised, tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
             if self.enable_gaze_loss:
                 gaze = self.gaze_loss_forward(restored, ctx.canonical)
                 self.log("gaze_loss", gaze)
@@ -875,19 +959,21 @@ class Trainer:
                     total = total + torch.stack(tuple(smirk.values())).sum()
 
         if ctx.hq_input is not None:
-            range_loss = self._hq_range_loss(fake)
+            range_loss = self._hq_range_loss(fake, ctx.region_mask)
             self.log("hq_range_loss", range_loss)
             total = total + range_loss
 
         if self.enable_vgg_loss or self.enable_l1_loss:
-            comparison = self._hq_downsample(fake, ctx.hq_input)
-            reference = self._clamped_display(ctx.hq_input) if ctx.hq_input is not None else ctx.target
+            if ctx.hq_input is None:
+                comparison, reference, comparison_mask = supervised, ctx.target, ctx.region_mask
+            else:
+                comparison, reference, comparison_mask = self._reconstruction_inputs(fake, ctx)
             if self.enable_vgg_loss:
                 vgg = self._compute_vgg_loss(fake, ctx, comparison=comparison, reference=reference)
                 self.log("vgg_loss", vgg)
                 total = total + vgg
             if self.enable_l1_loss:
-                l1 = self._compute_l1_loss(fake, ctx, comparison=comparison, reference=reference)
+                l1 = self._compute_l1_loss(fake, ctx, comparison=comparison, reference=reference, comparison_mask=comparison_mask)
                 self.log("l1_loss", l1)
                 total = total + l1
         return total
@@ -972,6 +1058,7 @@ class Trainer:
         weights: Tensor | None,
         *,
         hq_input: Tensor | None = None,
+        region_mask: Tensor | None = None,
     ) -> list[tuple[str, Tensor]]:
         ctx = LossContext(
             target=target,
@@ -984,6 +1071,7 @@ class Trainer:
             smirk_reference=smirk_reference,
             smirk_sample_weights=weights,
             hq_input=hq_input,
+            region_mask=region_mask,
         )
         rows: list[tuple[str, Tensor]] = []
         leaf = generated.detach().float()
@@ -999,21 +1087,24 @@ class Trainer:
             rows.append((label, heat))
             grads.append(grad)
 
+        def supervised(x: Tensor) -> Tensor:
+            return _compose_loss_region(x, ctx.target, ctx.region_mask)
+
         was_training = self.net_d.training
         self.net_d.eval()
         try:
-            add("GAN GRAD", lambda x: self.gan_loss(self.net_d(x)))
+            add("GAN GRAD", lambda x: self.gan_loss(self.net_d(supervised(x))))
             if self.enable_wfm_loss:
                 with torch.no_grad():
                     _, teacher_features = self.net_d(ctx.target, False, True)
-                add("WFM GRAD", lambda x: self.wfm_loss(self.net_d(x, False, True)[1], teacher_features))
+                add("WFM GRAD", lambda x: self.wfm_loss(self.net_d(supervised(x), False, True)[1], teacher_features))
         finally:
             self.net_d.train(was_training)
 
         add("ID GRAD", lambda x: self._compute_id_loss(x, ctx, log_threshold=False))
 
         def restore_fn(x: Tensor) -> Tensor:
-            return self._restore_for_geometry_loss(x, tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
+            return self._restore_for_geometry_loss(supervised(x), tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
 
         if self.enable_gaze_loss:
             add("GAZE GRAD", lambda x: self.gaze_loss_forward(restore_fn(x), ctx.canonical))
@@ -1024,35 +1115,165 @@ class Trainer:
 
             add("SMIRK GRAD", _smirk)
         if ctx.hq_input is not None:
-            add("HQ_RANGE GRAD", self._hq_range_loss)
+            add("HQ_RANGE GRAD", lambda x: self._hq_range_loss(x, ctx.region_mask))
         if self.enable_vgg_loss:
             add("VGG GRAD", lambda x: self._compute_vgg_loss(x, ctx))
         if self.enable_l1_loss:
             add("L1 GRAD", lambda x: self._compute_l1_loss(x, ctx))
         return _format_sample_gradient_rows(rows, grads, heatmap_scale=SAMPLE_GRADIENT_HEATMAP_SCALE)
 
+    def _stage_region_candidate(self) -> RegionCandidate:
+        device = getattr(self, "device", None)
+        stream = getattr(self, "_region_prefetch_stream", None)
+        if device is not None and device.type == "cuda" and stream is None:
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            self._region_prefetch_stream = stream
+        # Independent producer stream: no dependence on the previous G/D
+        # queue. DALI uses the current PyTorch stream for its output handoff.
+        external_inputs: list[Tensor] = []
+        try:
+            with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                batch = self._prepare_training_batch(external_inputs if stream is not None else None)
+                assert batch.region_mask is not None
+                if stream is not None:
+                    # DALI may hand out externally managed DLPack storage. The
+                    # PyTorch caching allocator cannot record a consumer stream
+                    # for such storage. Clone only non-owned CUDA outputs.
+                    def own(item: Tensor | None) -> Tensor | None:
+                        if item is not None and item.is_cuda and not item.untyped_storage().resizable():
+                            return item.clone()
+                        return item
+                    batch = StepBatch(*(own(item) for item in batch))
+                valid = batch.region_mask.flatten(1).mean(dim=1) >= MIN_FACE_REGION_COVERAGE
+                if not valid.is_cuda:
+                    return RegionCandidate(batch, valid, None)
+                host_valid = torch.empty(valid.shape, dtype=torch.bool, pin_memory=True)
+                host_valid.copy_(valid, non_blocking=True)
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(valid.device))
+                return RegionCandidate(batch, host_valid, ready, tuple(external_inputs))
+        except BaseException:
+            # An exception before recording the event must not release DALI
+            # owners while earlier producer kernels still read their storage.
+            if external_inputs and stream is not None:
+                stream.synchronize()
+            raise
+
+    def _prefetch_region_candidate(self) -> None:
+        if getattr(self, "loss_region_face", False) and self.device.type == "cuda":
+            self._region_pending = self._stage_region_candidate()
+
+    def _close_region_prefetch(self) -> None:
+        stream = getattr(self, "_region_prefetch_stream", None)
+        if stream is None:
+            return
+        stream.synchronize()
+        self._region_prefetch_stream = None
+        self._region_pending = self._region_remainder = None
+
     def _next_training_batch(self) -> StepBatch:
+        if not getattr(self, "loss_region_face", False):
+            return self._prepare_training_batch()
+
+        # Keep one candidate and unused valid rows from the previous batch.
+        # Validation runs on the producer stream alongside previous G/D work.
+        pending = getattr(self, "_region_pending", None)
+        self._region_pending = None
+        remainder = getattr(self, "_region_remainder", None)
+        self._region_remainder = None
+        parts = [] if remainder is None else [remainder]
+        collected = 0 if remainder is None else len(remainder.src)
+        empty_streak = 0
+        while empty_streak < MAX_EMPTY_REGION_BATCHES:
+            candidate = pending if pending is not None else self._stage_region_candidate()
+            pending = None
+            batch, valid, ready = candidate.batch, candidate.valid, candidate.ready
+            # Never turn a CUDA tensor into a Python bool. If data is late,
+            # wait only for this candidate event, not later training kernels.
+            if ready is not None:
+                self._region_gpu_candidates = getattr(self, "_region_gpu_candidates", 0) + 1
+                if not ready.query():
+                    self._region_prefetch_waits = getattr(self, "_region_prefetch_waits", 0) + 1
+                    ready.synchronize()
+            count = len(valid)
+            valid_count = int(valid.sum())
+            self._region_seen = getattr(self, "_region_seen", 0) + count
+            self._region_rejected = getattr(self, "_region_rejected", 0) + count - valid_count
+            if valid_count != count and hasattr(self, "io"):
+                self.io.warn("invalid-region-samples", "面部有效面积不足，丢弃 %d/%d 样本并从后续数据补齐", count - valid_count, count)
+            if valid_count == 0:
+                empty_streak += 1
+                continue
+            # Progress resets the empty-batch limit, so a sparse but usable
+            # dataset cannot abort merely because filling takes >16 batches.
+            empty_streak = 0
+            needed = count - collected  # DataLoader always yields complete batches.
+            # All GPU inputs now belong to the torch allocator. Mark their
+            # actual consumer stream for safe asynchronous lifetime management.
+            if batch.src.is_cuda and getattr(self, "_region_prefetch_stream", None) is not None:
+                consumer = torch.cuda.current_stream(batch.src.device)
+                for item in batch:
+                    if item is not None and item.is_cuda:
+                        item.record_stream(consumer)
+            if valid_count != count:
+                indices = valid.nonzero().flatten()
+                if batch.src.is_cuda:
+                    indices = indices.pin_memory().to(batch.src.device, non_blocking=True)
+                batch = StepBatch(*(item.index_select(0, indices) if item is not None else None for item in batch))
+            take = min(valid_count, needed)
+            parts.append(batch if take == valid_count else _slice_step_batch(batch, 0, take))
+            collected += take
+            if collected == count:
+                if take < valid_count:
+                    self._region_remainder = _slice_step_batch(batch, take)
+                return _join_step_batches(parts)
+        raise FaceRegionBatchError(f"Unable to fill a batch: {MAX_EMPTY_REGION_BATCHES} consecutive candidates have no valid face regions")
+
+    def _prepare_training_batch(self, external_inputs: list[Tensor] | None = None) -> StepBatch:
         batch = self.dataset.next()
+        if external_inputs is not None:
+            # Retain original DALI outputs before parsing/occlusion, including
+            # dst when augmentation replaces it with a PyTorch-owned tensor.
+            external_inputs.extend(item for item in batch if item.is_cuda and not item.untyped_storage().resizable())
         src, dst, canonical, theta_restore, same_mask, identity_faces = batch
         labels = None
         if self.face_parser is not None:
             with torch.no_grad(), autocast(device_type="cuda", enabled=False):
                 labels = self.face_parser.predict_labels(dst.float())
-        gate = None
+        visibility = strict_visibility = None
+        region_face = getattr(self, "loss_region_face", False)
         if self.occlusion is not None:
-            dst, gate = self.occlusion.apply(dst)
-        weights = gate.detach().float().flatten(1).mean(dim=1).clamp(0, 1) if gate is not None else None
+            if region_face:
+                dst, visibility, strict_visibility = self.occlusion.apply(dst, return_visibility=True)
+            else:
+                dst, visibility = self.occlusion.apply(dst)
+        weights = visibility.detach().float().flatten(1).mean(dim=1).clamp(0, 1) if visibility is not None else None
+        keep = None
         if self.parsing_exclusion_indices is not None:
             assert labels is not None
             keep = (~torch.isin(labels, self.parsing_exclusion_indices)).unsqueeze(1).to(dtype=dst.dtype)
-            gate = keep if gate is None else gate * keep
-        mask_teacher = None
-        if self.enable_mask_loss:
+        gate = keep if visibility is None else visibility if keep is None else visibility * keep
+        mask_teacher = region_mask = None
+        if self.enable_mask_loss or region_face:
             assert labels is not None and self.face_parser is not None
             indices = self.face_parser.get_buffer("face_part_indices")
             face_mask = torch.isin(labels, indices).unsqueeze(1).float()
-            mask_teacher = face_mask if gate is None else face_mask * gate.float()
-        return StepBatch(src, dst, canonical, theta_restore, same_mask, identity_faces, gate, weights, mask_teacher)
+            if self.enable_mask_loss:
+                mask_teacher = face_mask if gate is None else face_mask * gate.float()
+            if region_face:
+                # Feather inward only: excluded parsing labels receive exactly
+                # zero RGB-loss gradient, including at the boundary.
+                radius = max(1, min(face_mask.shape[-2:]) // 128)
+                region_mask = face_mask * NF.avg_pool2d(face_mask, 2 * radius + 1, stride=1,
+                                                        padding=radius, count_include_pad=False)
+                if strict_visibility is not None:
+                    region_mask = region_mask * strict_visibility.detach().float()
+                region_mask = region_mask.detach()
+                # Visibility is already in the common region. Keep ID-only
+                # parsing exclusions without multiplying occlusion alpha twice.
+                gate = keep
+        return StepBatch(src, dst, canonical, theta_restore, same_mask, identity_faces, gate, weights, mask_teacher, region_mask)
 
     @torch.no_grad()
     def _hq_input(self, target: Tensor, id_vectors: Tensor) -> Tensor:
@@ -1078,6 +1299,8 @@ class Trainer:
         current_gate: Tensor | None = None,
         sample_weights: Tensor | None = None,
         current_weights: Tensor | None = None,
+        sample_region_mask: Tensor | None = None,
+        current_region_mask: Tensor | None = None,
     ) -> None:
         previous = [t.to(self.device) for t in sample_reference]
         half = previous[0].shape[0]
@@ -1085,6 +1308,7 @@ class Trainer:
         src, dst, canonical, theta, same_mask, identity_faces = active
         gate = torch.cat((sample_gate.to(self.device), current_gate[: self.batch_size - half]), dim=0) if sample_gate is not None and current_gate is not None else None
         weights = torch.cat((sample_weights.to(self.device), current_weights[: self.batch_size - half]), dim=0) if sample_weights is not None and current_weights is not None else None
+        region_mask = torch.cat((sample_region_mask.to(self.device), current_region_mask[: self.batch_size - half]), dim=0) if sample_region_mask is not None and current_region_mask is not None else None
         with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
             id_vectors = self.generator_id_encoder_forward(identity_faces)
             hq_input = None
@@ -1096,8 +1320,11 @@ class Trainer:
             else:
                 generated, mask = self.net_g_ema(dst, id_vectors), None
             restore_theta = theta if self.geometry_augmentation_enabled else None
-            source_embeddings = self._reference_identity(id_vectors, identity_faces, hq_input, restore_theta)
-            id_input = self.prepare_identity_encoder_faces(generated.float().clamp(-1.0, 1.0) if hq_input is not None else generated, restore_theta)
+            source_embeddings = self._reference_identity(id_vectors, identity_faces, hq_input, restore_theta,
+                                                         target=dst, region_mask=region_mask)
+            supervised = _compose_loss_region(generated, dst, region_mask)
+            visible = generated.float().clamp(-1.0, 1.0) if hq_input is not None else generated
+            id_input = self.prepare_identity_encoder_faces(_compose_loss_region(visible, dst, region_mask), restore_theta)
             rows = [
                 ("SOURCE / SRC", src),
                 ("TARGET / DST", dst),
@@ -1107,6 +1334,9 @@ class Trainer:
             ]
             if hq_input is not None:
                 rows.insert(2, ("HQ INPUT / LR", NF.interpolate(self._clamped_display(hq_input), size=generated.shape[-2:], mode="bilinear", align_corners=False)))
+            if region_mask is not None:
+                rows.append(("LOSS REGION", region_mask.mul(2).sub(1).expand(-1, 3, -1, -1)))
+                rows.append(("MASKED OUTPUT", supervised))
             if mask is not None:
                 rows.append(("MASK", mask.mul(2).sub(1).expand(-1, 3, -1, -1)))
             grid = self._make_geometry_restore_grid(theta, dst) if self.geometry_augmentation_enabled and self._has_geometry_loss() else None
@@ -1115,7 +1345,7 @@ class Trainer:
             rows.extend(
                 self._sample_grad_maps(
                     generated, dst, geometry_reference, restore_theta,
-                    same_mask, source_embeddings, grid, gate, reference, weights, hq_input=hq_input,
+                    same_mask, source_embeddings, grid, gate, reference, weights, hq_input=hq_input, region_mask=region_mask,
                 )
             )
             image = np.concatenate([render_sample_row_rgb(value, label, self.batch_size) for label, value in rows], axis=0)
@@ -1127,6 +1357,7 @@ class Trainer:
         sample_ref = tuple(x[:half].detach().cpu() for x in sample.training_batch)
         sample_gate = sample.gate[:half].detach().cpu() if sample.gate is not None else None
         sample_weights = sample.weights[:half].detach().cpu() if sample.weights is not None else None
+        sample_region_mask = sample.region_mask[:half].detach().cpu() if sample.region_mask is not None else None
         del sample
         with tqdm(total=None, initial=self.completed_step, mininterval=1, bar_format="{n_fmt:7} | 速度 {rate_fmt:3} | 训练时间 {elapsed}") as progress:
             while True:
@@ -1141,17 +1372,19 @@ class Trainer:
                 self.optim_g.zero_grad(set_to_none=True)
                 batch = self._next_training_batch()
                 self._step_in_progress = True
+                if batch.region_mask is not None and (self.completed_step + 1) % self.log_interval == 0:
+                    self.log("loss_region_coverage", batch.region_mask.mean())
                 with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
                     with torch.no_grad():
                         id_vectors = self.generator_id_encoder_forward(batch.identity_faces)
                     hq_input = self._hq_input(batch.dst, id_vectors) if self.hq_training else None
                     generated, target, mask_logits = self._generate_training(batch.dst, id_vectors, hq_input)
                 self.net_d.requires_grad_(True)
-                self._update_discriminator(generated, target)
+                self._update_discriminator(generated, target, batch.region_mask)
                 if self.use_cosine_lr_d:
                     self.lr_scheduler_d.step()
                 with torch.no_grad(), autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
-                    source_identity = self._reference_identity(id_vectors, batch.identity_faces, hq_input, batch.theta_restore if self.geometry_augmentation_enabled else None)
+                    source_identity = self._reference_identity(id_vectors, batch.identity_faces, hq_input, batch.theta_restore if self.geometry_augmentation_enabled else None, target=target, region_mask=batch.region_mask)
                 geometry_reference = self._geometry_reference(batch.canonical) if self._has_geometry_loss() else batch.canonical
                 smirk_reference = self.smirk_reference_forward(geometry_reference) if self.enable_smirk_loss else None
                 self.net_d.requires_grad_(False)
@@ -1168,7 +1401,7 @@ class Trainer:
                             g_loss = self._generator_loss(
                                 generated, target, geometry_reference, batch.theta_restore, batch.same_mask,
                                 source_identity, restore_grid, batch.gate, smirk_reference, batch.weights,
-                                mask_logits, batch.mask_teacher, hq_input=hq_input,
+                                mask_logits, batch.mask_teacher, hq_input=hq_input, region_mask=batch.region_mask,
                             )
                         if _scaled_backward_step(g_loss, self.optim_g, self.scaler_g):
                             break
@@ -1182,6 +1415,15 @@ class Trainer:
                 self._completed_step += 1
                 self._step_in_progress = False
                 self.flush_logs()
+                if batch.region_mask is not None and self.completed_step % self.log_interval == 0:
+                    # These counters already live on the CPU; avoid a needless
+                    # H2D/D2H round trip through the asynchronous GPU logger.
+                    self.io.submit_metrics(
+                        self.completed_step,
+                        ("loss_region_rejected_ratio", "loss_region_prefetch_wait_ratio"),
+                        [self._region_rejected / self._region_seen,
+                         getattr(self, "_region_prefetch_waits", 0) / max(1, getattr(self, "_region_gpu_candidates", 0))],
+                    )
                 progress.update(1)
                 if self._stop_requested:
                     raise KeyboardInterrupt
@@ -1189,12 +1431,15 @@ class Trainer:
                     self._checkpoint_due = True
                 if self._checkpoint_due:
                     self._checkpoint_due = not self.save_ckpt()
+                # The current step is safe and any due checkpoint takes priority.
+                # Only then stage the next candidate on its producer stream.
+                self._prefetch_region_candidate()
                 if self.completed_step % self.sample_save_every == 0:
                     if not self.io.can_submit_sample():
                         self.io.warn("preview-queue", "外围 I/O 队列忙，跳过 step=%d 的预览计算", self.completed_step)
                         continue
                     try:
-                        self._save_sample(sample_ref, batch.training_batch, sample_gate, batch.gate, sample_weights, batch.weights)
+                        self._save_sample(sample_ref, batch.training_batch, sample_gate, batch.gate, sample_weights, batch.weights, sample_region_mask, batch.region_mask)
                     except torch.cuda.OutOfMemoryError as error:
                         _LOG.warning("预览 step=%d 显存不足，跳过本次样本：%s", self.completed_step, error)
                         torch.cuda.empty_cache()
@@ -1394,8 +1639,11 @@ def main() -> None:
             _finish_metadata(trainer, paths, status="interrupted")
             raise SystemExit(130) from None
         except BaseException as exc:
-            if isinstance(exc, OSError) and not train_updates:
-                _save_exit_checkpoint(trainer, "外部 I/O 故障终止")
+            if not train_updates:
+                if isinstance(exc, OSError):
+                    _save_exit_checkpoint(trainer, "外部 I/O 故障终止")
+                elif isinstance(exc, FaceRegionBatchError):
+                    _save_exit_checkpoint(trainer, "有效面部样本不足终止")
             _finish_metadata(trainer, paths, status="failed", error={"type": type(exc).__name__, "message": str(exc)})
             raise
         else:

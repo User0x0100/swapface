@@ -353,6 +353,110 @@ def test_training_continues_during_noncritical_io_failures(tmp_path, monkeypatch
     assert saved.read_bytes() == before
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP Trainer")
+@pytest.mark.parametrize("failure,region,checkpoint_interval", [
+    ("read", "face", 100),
+    ("empty", "face", 100),
+    ("wrapped_read", "face", 100),
+    ("wrapped_read", "face", 1),
+    ("wrapped_read", "full", 100),
+])
+def test_face_region_failure_saves_completed_step_from_cli(tmp_path, monkeypatch, failure, region, checkpoint_interval):
+    import sys
+    from torch import nn
+    import torch.nn.functional as F
+    import swapface.train as training
+    from swapface.config import resolve_train_config
+
+    calls = []
+    save_attempts = []
+    original_save = training.Trainer.save_ckpt
+
+    def track_save(trainer, **kwargs):
+        save_attempts.append(trainer.completed_step)
+        return original_save(trainer, **kwargs)
+
+    monkeypatch.setattr(training.Trainer, "save_ckpt", track_save)
+    if failure == "wrapped_read":
+        from types import SimpleNamespace
+        dali = pytest.importorskip("swapface.dataloader_dali")
+
+        def worker_failure():
+            try:
+                raise OSError(errno.EIO, "next candidate read failed")
+            except OSError as error:
+                raise Exception("Exception traceback received from worker thread") from error
+
+        backend = dali._DALITrainingDataLoader.__new__(dali._DALITrainingDataLoader)
+        backend._iterator = SimpleNamespace(next=worker_failure)
+
+    class Encoder(nn.Module):
+        def __init__(self, provider):
+            super().__init__()
+
+        def forward(self, x):
+            return F.normalize(F.pad(x.mean((2, 3)), (0, 509)), dim=1)
+
+    class Loader:
+        def __init__(self, **kwargs):
+            pass
+
+        def next(self):
+            calls.append(len(calls) + 1)
+            if failure in ("read", "wrapped_read") and len(calls) == 3:
+                assert save_attempts == ([1] if checkpoint_interval == 1 else [])
+                if failure == "wrapped_read":
+                    backend.next()
+                raise OSError(errno.EIO, "next candidate read failed")
+            x = torch.rand(2, 3, 32, 32, device="cuda") * 2 - 1
+            theta = torch.eye(2, 3, device="cuda").unsqueeze(0).expand(2, -1, -1)
+            return x, x, x, theta, torch.ones(2, device="cuda", dtype=torch.bool), F.interpolate(x, size=112)
+
+    class Parser(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.register_buffer("face_part_indices", torch.tensor([1]))
+
+        def predict_labels(self, x):
+            return torch.full((len(x), *x.shape[-2:]), int(len(calls) <= 2), dtype=torch.long, device=x.device)
+
+    monkeypatch.setattr(training, "IDEncoder", Encoder)
+    monkeypatch.setattr("losses.identity.IDEncoder", Encoder)
+    monkeypatch.setattr(training, "TrainingDataLoader", Loader)
+    monkeypatch.setattr(training, "FaceMasker", Parser)
+    monkeypatch.setattr(training, "_configure_training_runtime", lambda: None)
+    config = resolve_train_config({
+        "train": {"precision": "fp32", "device": "cuda", "batch_size": 2, "compile_module": False,
+                  "log_interval": 100, "checkpoint_save_every": checkpoint_interval, "sample_save_every": 100},
+        "generator": {"img_resolution": 32, "latent_resolution": 8, "base_ch": 4, "max_ch": 8, "num_latent": 1},
+        "discriminator": {"type": "UNET", "img_resolution": 32, "base_ch": 4},
+        "loss": {"region": {"mode": region}, "r1": {"enable": False}, "vgg": {"enable": False},
+                 "gaze": {"enable": False}, "smirk": {"enable": False}},
+        "data": {"src": [{"path": "unused"}], "dst": [{"path": "unused"}],
+                 "augmentation": {"rotation_range": [0, 0], "scale_factor_range": [1, 1],
+                                  "tx_range": [0, 0], "ty_range": [0, 0]}}
+    })
+    monkeypatch.setattr(training, "load_train_config", lambda _: config)
+    monkeypatch.setattr(sys, "argv", ["swapface.train", "new", "--runs-root", str(tmp_path)])
+    error = training.FaceRegionBatchError if failure == "empty" else OSError
+    with pytest.raises(error) as caught:
+        training.main()
+    if failure == "wrapped_read":
+        assert type(caught.value.__cause__) is Exception
+        assert isinstance(caught.value.__cause__.__cause__, OSError)
+
+    paths = RunPaths.from_root(next(tmp_path.iterdir()))
+    assert len(calls) == (2 + training.MAX_EMPTY_REGION_BATCHES if failure == "empty" else 3)
+    assert read_json(paths.metadata)["status"] == "failed"
+    checkpoint_name = read_json(paths.latest)["checkpoint"]
+    assert checkpoint_name == "step_000000001.pth"
+    checkpoint = torch.load(paths.checkpoints / checkpoint_name, weights_only=False)
+    assert checkpoint["step"] == 1
+    for key in ("optim_g", "optim_d"):
+        state = checkpoint["training_state"][key]["state"]
+        assert state and all(int(value["step"]) == 1 for value in state.values())
+
+
 def test_shutdown_recovery_when_external_checkpoint_hangs(tmp_path, monkeypatch):
     paths = RunPaths.from_root(tmp_path / "run")
     entered, release = threading.Event(), threading.Event()

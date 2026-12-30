@@ -1,4 +1,6 @@
 import math
+from collections.abc import Callable
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -65,38 +67,38 @@ class IDInject(nn.Module):
 
 
 class FromRGB(nn.Sequential):
-    def __init__(self, in_ch: int, out_ch: int) -> None:
+    def __init__(self, in_ch: int, out_ch: int, *, activation: Callable[[], nn.Module] = nn.SiLU) -> None:
         super().__init__(
             nn.Conv2d(in_ch, out_ch // 2, kernel_size=7, stride=1, padding=3, padding_mode="reflect"),
-            nn.SiLU(),
+            activation(),
             nn.Conv2d(out_ch // 2, out_ch, kernel_size=3, stride=1, padding=1),
-            nn.SiLU(),
+            activation(),
         )
 
 
 class ToRGB(nn.Sequential):
-    def __init__(self, in_ch: int, out_ch: int) -> None:
+    def __init__(self, in_ch: int, out_ch: int, *, activation: Callable[[], nn.Module] = nn.SiLU) -> None:
         super().__init__(
             nn.Conv2d(in_ch, in_ch // 2, kernel_size=3, stride=1, padding=1),
-            nn.SiLU(),
+            activation(),
             nn.Conv2d(in_ch // 2, out_ch, kernel_size=7, stride=1, padding=3, padding_mode="reflect"),
         )
 
 
 class UpSample(nn.Sequential):
-    def __init__(self, in_ch: int, out_ch: int) -> None:
+    def __init__(self, in_ch: int, out_ch: int, *, activation: Callable[[], nn.Module] = nn.SiLU) -> None:
         super().__init__(
             nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
             nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=1, padding=1),
-            nn.SiLU(),
+            activation(),
         )
 
 
 class DownSample(nn.Sequential):
-    def __init__(self, in_ch: int, out_ch: int) -> None:
+    def __init__(self, in_ch: int, out_ch: int, *, activation: Callable[[], nn.Module] = nn.SiLU) -> None:
         super().__init__(
             nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
+            activation(),
         )
 
 
@@ -230,6 +232,108 @@ class InSwapper(nn.Module):
         return (result, resized) if return_resize_in else result
 
 
+class DFMIdentityProjection(nn.Module):
+    """Source-only contribution to the decoder seed; can be precomputed."""
+
+    def __init__(self, id_dim: int, width: int) -> None:
+        super().__init__()
+        self.mapping = WSpaceMap(id_dim)
+        self.to_seed = nn.Linear(id_dim, width, bias=False)
+        self.width = width
+
+    def forward(self, identity: Tensor) -> Tensor:
+        return self.to_seed(self.mapping(identity))
+
+
+_DFM_NEGATIVE_SLOPE = 0.2
+
+
+class DFMAttributeBottleneck(nn.Module):
+    """Discard the spatial bypass: every target feature passes through one vector."""
+
+    def __init__(self, channels: int, resolution: int, bottleneck_channels: int, bottleneck_dim: int) -> None:
+        super().__init__()
+        self.resolution = resolution
+        self.channels = bottleneck_channels
+        self.width = resolution ** 2 * bottleneck_channels
+        self.compress = nn.Sequential(nn.Conv2d(channels, bottleneck_channels, 1), nn.LeakyReLU(_DFM_NEGATIVE_SLOPE))
+        self.to_attributes = nn.Sequential(nn.Linear(self.width, bottleneck_dim), nn.LeakyReLU(_DFM_NEGATIVE_SLOPE))
+        self.from_attributes = nn.Linear(bottleneck_dim, self.width)
+        self.expand = nn.Conv2d(bottleneck_channels, channels, 1)
+
+    def forward(self, feature: Tensor, identity_seed: Tensor) -> Tensor:
+        attributes = self.to_attributes(self.compress(feature).flatten(1))
+        # Exactly equivalent to a Linear applied to concat(attributes, mapped_id),
+        # factored so the identity-only projection can stay on the server.
+        seed = F.leaky_relu(self.from_attributes(attributes) + identity_seed, _DFM_NEGATIVE_SLOPE)
+        return self.expand(seed.reshape(-1, self.channels, self.resolution, self.resolution))
+
+
+class DFM(nn.Module):
+    """DFM-inspired global bottleneck with dynamic identity-conditioned decoding."""
+
+    def __init__(
+        self,
+        img_resolution: int = 512,
+        img_channels: int = 3,
+        id_dim: int = 512,
+        bottleneck_resolution: int = 8,
+        bottleneck_channels: int = 64,
+        bottleneck_dim: int = 1024,
+        base_ch: int = 64,
+        max_ch: int = 256,
+    ) -> None:
+        super().__init__()
+        if base_ch < 2 or max_ch < base_ch or not (1 <= bottleneck_channels <= max_ch) or bottleneck_dim < 1:
+            raise ValueError("invalid DFM channel or bottleneck dimension")
+        if bottleneck_resolution < 2 or img_resolution % bottleneck_resolution:
+            raise ValueError("DFM bottleneck_resolution must be >= 2 and divide img_resolution")
+        scale = img_resolution // bottleneck_resolution
+        if scale < 2 or scale & (scale - 1):
+            raise ValueError("img_resolution / bottleneck_resolution must be a power of 2 >= 2")
+        depth = scale.bit_length() - 1
+        channels = [min(max_ch, base_ch * 2**i) for i in range(depth + 1)]
+        self.img_resolution = img_resolution
+        activation = partial(nn.LeakyReLU, negative_slope=_DFM_NEGATIVE_SLOPE)
+        self.from_rgb = FromRGB(img_channels, base_ch, activation=activation)
+        self.encoder = nn.ModuleList(DownSample(channels[i], channels[i + 1], activation=activation) for i in range(depth))
+        self.bottleneck = DFMAttributeBottleneck(channels[-1], bottleneck_resolution, bottleneck_channels, bottleneck_dim)
+        self.identity_projection = DFMIdentityProjection(id_dim, self.bottleneck.width)
+        self.decoder = nn.ModuleList(UpSample(channels[i], channels[i - 1], activation=activation) for i in range(depth, 0, -1))
+        self.to_rgb = ToRGB(base_ch, img_channels, activation=activation)
+
+        # The no-skip target path must survive both low-contrast and bright
+        # inputs. LeakyReLU is positively homogeneous, unlike SiLU whose
+        # effective gain changes with activation magnitude. Match its
+        # fan-in initialization at every depth, without adding normalization.
+        activation_gain = nn.init.calculate_gain("leaky_relu", _DFM_NEGATIVE_SLOPE)
+        linear_gains = {
+            # The independently precomputable WSpaceMap still uses SiLU.
+            self.identity_projection.mapping[0]: 1.7,
+            self.identity_projection.mapping[2]: 1.0,
+            self.identity_projection.to_seed: 0.5,
+            self.bottleneck.from_attributes: 1.0,
+            self.bottleneck.expand: 1.0,
+            self.to_rgb[-1]: 0.25,
+        }
+        for module in self.modules():
+            if isinstance(module, (nn.Conv2d, nn.Linear)):
+                gain = linear_gains.get(module, activation_gain)
+                nn.init.normal_(module.weight, std=gain / math.sqrt(module.weight[0].numel()))
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward(self, x: Tensor, id_feat: Tensor, return_resize_in: bool = False) -> Tensor | tuple[Tensor, Tensor]:
+        identity_seed = self.identity_projection(id_feat)
+        result, resized = InSwapper.run_unet(
+            x, img_resolution=self.img_resolution, from_rgb=self.from_rgb,
+            encoder=self.encoder, decoder=self.decoder, to_rgb=self.to_rgb,
+            skip_layers=(), skip_mode="cat",
+            apply_bottleneck=lambda feature: self.bottleneck(feature, identity_seed),
+        )
+        return (result, resized) if return_resize_in else result
+
+
 class StyleGAN2Swap(nn.Module):
     """Single-stage StyleSwap synthesis with optional mask head."""
 
@@ -286,7 +390,7 @@ class StyleGAN2Swap(nn.Module):
 
 
 class Generator(nn.Module):
-    """Single-stage generator, selecting InSwapper U-Net or StyleSwap synthesis."""
+    """Single-stage generator, selecting InSwapper, DFM or StyleSwap synthesis."""
 
     def __init__(
         self,
@@ -309,6 +413,9 @@ class Generator(nn.Module):
         mask_noise_blank_level: int = 9,
         mask_guidance_epsilon: float = 1e-4,
         mask_guidance_interpolation: str = "bilinear",
+        bottleneck_resolution: int = 8,
+        bottleneck_channels: int = 64,
+        bottleneck_dim: int = 1024,
     ) -> None:
         super().__init__()
         img_channels = 3
@@ -326,6 +433,16 @@ class Generator(nn.Module):
                 "latent_resolution": latent_resolution, "num_latent": num_latent,
                 "base_ch": base_ch, "max_ch": max_ch,
                 "skip_mode": skip_mode, "skip_layers": list(self.core.skip_layers),
+            }
+        elif type == "dfm":
+            self.core = DFM(
+                img_resolution=img_resolution, img_channels=img_channels, id_dim=id_dim,
+                bottleneck_resolution=bottleneck_resolution, bottleneck_channels=bottleneck_channels,
+                bottleneck_dim=bottleneck_dim, base_ch=base_ch, max_ch=max_ch,
+            )
+            self.network_cfg = common | {
+                "bottleneck_resolution": bottleneck_resolution, "bottleneck_channels": bottleneck_channels,
+                "bottleneck_dim": bottleneck_dim, "base_ch": base_ch, "max_ch": max_ch,
             }
         elif type == "stylegan2":
             self.core = StyleGAN2Swap(

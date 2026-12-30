@@ -76,7 +76,8 @@ class TestIdentityParsing(unittest.TestCase):
         trainer.face_parser = parser
         trainer.parsing_exclusion_indices = torch.tensor([4, 12])
         trainer.enable_mask_loss = False
-        _, augmented, _, _, _, _, result_gate, weights, teacher = trainer._next_training_batch()
+        _, augmented, _, _, _, _, result_gate, weights, teacher, region = trainer._next_training_batch()
+        assert region is None
         assert teacher is None
         torch.testing.assert_close(parser.last_input, dst)
         torch.testing.assert_close(augmented, dst + .1)
@@ -128,7 +129,7 @@ class TestIdentityParsing(unittest.TestCase):
         trainer.occlusion = trainer.face_parser = None
         trainer.parsing_exclusion_indices = None
         trainer.enable_mask_loss = False
-        assert trainer._next_training_batch()[-3:] == (None, None, None)
+        assert trainer._next_training_batch()[-4:] == (None, None, None, None)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Inference-only identity conditioning split for InSwapper and StyleGAN2 models.
+"""Inference-only identity conditioning split for InSwapper, DFM and StyleGAN2 models.
 
 All identity-to-modulation weights live exclusively in IdentityProjection. The
 runtime receives only precomputed modulation values and reuses the exact same
@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from models.networks import Generator, IDInject, InSwapper, StyleGAN2Swap, apply_film, residual_rms_norm
+from models.networks import DFM, Generator, IDInject, InSwapper, StyleGAN2Swap, apply_film, residual_rms_norm
 from models.stylegan2 import (
     ModulatedConv2d,
     StyledConv,
@@ -117,6 +117,29 @@ class PrecomputedInSwapper(nn.Module):
             skip_layers=self.skip_layers,
             skip_mode=self.skip_mode,
             apply_bottleneck=apply_bottleneck,
+        )
+        return result
+
+
+class PrecomputedDFM(nn.Module):
+    """Client DFM: target attributes plus cached source decoder seed."""
+
+    def __init__(self, generator: DFM) -> None:
+        super().__init__()
+        self.img_resolution = generator.img_resolution
+        self.from_rgb = deepcopy(generator.from_rgb)
+        self.encoder = deepcopy(generator.encoder)
+        self.bottleneck = deepcopy(generator.bottleneck)
+        self.decoder = deepcopy(generator.decoder)
+        self.to_rgb = deepcopy(generator.to_rgb)
+        self.condition_width = generator.identity_projection.width
+
+    def forward(self, target: Tensor, conditioning: Tensor) -> Tensor:
+        result, _ = InSwapper.run_unet(
+            target, img_resolution=self.img_resolution, from_rgb=self.from_rgb,
+            encoder=self.encoder, decoder=self.decoder, to_rgb=self.to_rgb,
+            skip_layers=(), skip_mode="cat",
+            apply_bottleneck=lambda feature: self.bottleneck(feature, conditioning),
         )
         return result
 
@@ -292,6 +315,9 @@ class IdentityProjection(nn.Module):
         if isinstance(generator.core, InSwapper):
             self.mapping = InSwapperProjection(generator.core)
             self.generator_type = "inswapper"
+        elif isinstance(generator.core, DFM):
+            self.mapping = deepcopy(generator.core.identity_projection)
+            self.generator_type = "dfm"
         elif isinstance(generator.core, StyleGAN2Swap):
             self.mapping = StyleGAN2Projection(generator.core)
             self.generator_type = "stylegan2"
@@ -324,6 +350,9 @@ class SplitGenerator(nn.Module):
         if isinstance(generator.core, InSwapper):
             self.core = PrecomputedInSwapper(generator.core)
             self.generator_type = "inswapper"
+        elif isinstance(generator.core, DFM):
+            self.core = PrecomputedDFM(generator.core)
+            self.generator_type = "dfm"
         elif isinstance(generator.core, StyleGAN2Swap):
             self.core = PrecomputedStyleGAN2(generator.core)
             self.generator_type = "stylegan2"

@@ -210,6 +210,10 @@ class MaskLossConfig(_StrictModel):
     weight: NonNegativeFloat = 1.0
 
 
+class LossRegionConfig(_StrictModel):
+    mode: Literal["full", "face"] = "full"
+
+
 class GazeLossConfig(_StrictModel):
     enable: bool = False
     weight: NonNegativeFloat = 1.0
@@ -257,6 +261,7 @@ class LossSection(_StrictModel):
     r1: R1LossConfig = Field(default_factory=R1LossConfig)
     wfm: WfmLossConfig = Field(default_factory=WfmLossConfig)
     mask: MaskLossConfig | None = None
+    region: LossRegionConfig = Field(default_factory=LossRegionConfig)
     gaze: GazeLossConfig = Field(default_factory=GazeLossConfig)
     smirk: SmirkLossConfig = Field(default_factory=SmirkLossConfig)
     reconstruction: ReconstructionLossConfig = Field(default_factory=ReconstructionLossConfig)
@@ -295,6 +300,28 @@ class InSwapperGeneratorConfig(_StrictModel):
             raise ValueError("generator.latent_resolution must be >= 2 and img_resolution / latent_resolution must be a power of 2 >= 2")
         max_layer = (self.img_resolution // self.latent_resolution).bit_length() - 2
         self.skip_layers = _validate_unique_indices(self.skip_layers, max_layer, "generator.skip_layers")
+        return self
+
+
+class DFMGeneratorConfig(_StrictModel):
+    type: Literal["dfm"] = "dfm"
+    img_resolution: PositiveInt = 512
+    id_dim: Literal[512] = 512
+    bottleneck_resolution: PositiveInt = 8
+    bottleneck_channels: PositiveInt = 64
+    bottleneck_dim: PositiveInt = 1024
+    base_ch: Annotated[int, Field(ge=2)] = 64
+    max_ch: Annotated[int, Field(ge=2)] = 256
+
+    @model_validator(mode="after")
+    def _check_geometry(self) -> DFMGeneratorConfig:
+        if not (4 <= self.img_resolution <= 1024 and _is_power_of_two(self.img_resolution)):
+            raise ValueError("generator.img_resolution must be a power of 2 in [4,1024]")
+        if self.max_ch < self.base_ch or self.bottleneck_channels > self.max_ch:
+            raise ValueError("generator.base_ch/max_ch/bottleneck_channels invalid")
+        r = self.bottleneck_resolution
+        if r < 2 or r >= self.img_resolution or self.img_resolution % r or not _is_power_of_two(self.img_resolution // r):
+            raise ValueError("generator.bottleneck_resolution must be >= 2 and img_resolution / bottleneck_resolution must be a power of 2 >= 2")
         return self
 
 
@@ -343,7 +370,7 @@ class StyleGAN2GeneratorConfig(_StrictModel):
         return self
 
 
-GeneratorConfig = Annotated[InSwapperGeneratorConfig | StyleGAN2GeneratorConfig, Field(discriminator="type")]
+GeneratorConfig = Annotated[InSwapperGeneratorConfig | DFMGeneratorConfig | StyleGAN2GeneratorConfig, Field(discriminator="type")]
 
 
 class HQConfig(_StrictModel):
@@ -627,6 +654,8 @@ class TrainConfig(_StrictModel):
             dumped.pop("hq")
         if dumped["loss"]["mask"] is None:
             dumped["loss"].pop("mask")
+        if dumped["loss"]["region"]["mode"] == "full":
+            dumped["loss"].pop("region")
         if dumped["loss"]["identity"]["min_similarity"] is None:
             dumped["loss"]["identity"].pop("min_similarity")
             dumped["loss"]["identity"].pop("transition_width")
@@ -660,9 +689,11 @@ def resolve_generator_config(config: dict[str, Any]) -> dict[str, Any]:
     raw = _prepare_generator_raw(config.get("generator"))
     if raw["type"] == "inswapper":
         return _validate_model(InSwapperGeneratorConfig, raw).model_dump(mode="json")
+    if raw["type"] == "dfm":
+        return _validate_model(DFMGeneratorConfig, raw).model_dump(mode="json")
     if raw["type"] == "stylegan2":
         return _validate_model(StyleGAN2GeneratorConfig, raw).model_dump(mode="json")
-    raise ValueError("generator.type only supports inswapper/stylegan2")
+    raise ValueError("generator.type only supports inswapper/dfm/stylegan2")
 
 
 def resolve_discriminator_config(config: dict[str, Any]) -> dict[str, Any]:

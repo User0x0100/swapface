@@ -155,4 +155,4 @@ def test_batch_namedtuples_support_both_unpacking_and_attributes() -> None:
     tb = TrainingBatch(*tensors)
     assert len(tb) == 6 and tb.src is tensors[0] and tb.identity_faces is tensors[5]
     sb = StepBatch(*tensors, None, None, None)
-    assert len(sb) == 9 and sb.gate is None and sb.training_batch == tb
+    assert len(sb) == 10 and sb.gate is None and sb.region_mask is None and sb.training_batch == tb
