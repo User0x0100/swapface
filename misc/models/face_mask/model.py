@@ -61,7 +61,8 @@ class FaceMasker(nn.Module):
 
             self.model = BiSeNet(n_classes=FACE_PARSING_NUM_CLASSES)
             weight_path = hf_hub_download(repo_id=MODEL_REPOSITORY_ID, filename="79999_iter.pth")
-            state_dict = torch.load(weight_path, map_location=torch.device("cpu"), weights_only=True)
+            # PyTorch 2.16 的 weights_only 加载不兼容此已知旧版非 ZIP 权重，临时使用兼容加载。
+            state_dict = torch.load(weight_path, map_location=torch.device("cpu"), weights_only=False)
             # 过滤训练阶段遗留的辅助输出头（推理前向不使用）。
             state_dict = {key: value for key, value in state_dict.items() if not key.startswith(("conv_out16.", "conv_out32."))}
             self.model.load_state_dict(state_dict)
