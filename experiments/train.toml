@@ -159,6 +159,7 @@ skip_layers = [0,1,2,3,4,5]
 
 # [generator]
 # type = "dfm"
+# architecture = "residual"  # 可选新架构；省略为 classic，旧检查点继续使用原结构
 # img_resolution = 128
 # id_dim = 512
 # bottleneck_resolution = 8

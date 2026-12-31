@@ -121,29 +121,6 @@ class PrecomputedInSwapper(nn.Module):
         return result
 
 
-class PrecomputedDFM(nn.Module):
-    """Client DFM: target attributes plus cached source decoder seed."""
-
-    def __init__(self, generator: DFM) -> None:
-        super().__init__()
-        self.img_resolution = generator.img_resolution
-        self.from_rgb = deepcopy(generator.from_rgb)
-        self.encoder = deepcopy(generator.encoder)
-        self.bottleneck = deepcopy(generator.bottleneck)
-        self.decoder = deepcopy(generator.decoder)
-        self.to_rgb = deepcopy(generator.to_rgb)
-        self.condition_width = generator.identity_projection.width
-
-    def forward(self, target: Tensor, conditioning: Tensor) -> Tensor:
-        result, _ = InSwapper.run_unet(
-            target, img_resolution=self.img_resolution, from_rgb=self.from_rgb,
-            encoder=self.encoder, decoder=self.decoder, to_rgb=self.to_rgb,
-            skip_layers=(), skip_mode="cat",
-            apply_bottleneck=lambda feature: self.bottleneck(feature, conditioning),
-        )
-        return result
-
-
 def _modulated_layers(generator: nn.Module) -> list[ModulatedConv2d]:
     layers = [generator.conv_first.conv, generator.to_rgb_first.conv]
     if generator.to_mask_first is not None:
@@ -351,7 +328,9 @@ class SplitGenerator(nn.Module):
             self.core = PrecomputedInSwapper(generator.core)
             self.generator_type = "inswapper"
         elif isinstance(generator.core, DFM):
-            self.core = PrecomputedDFM(generator.core)
+            # Keep the exact trained image path; only the input has already
+            # passed through the server-side identity projection.
+            self.core = deepcopy(generator.core, {id(generator.core.identity_projection): nn.Identity()})
             self.generator_type = "dfm"
         elif isinstance(generator.core, StyleGAN2Swap):
             self.core = PrecomputedStyleGAN2(generator.core)

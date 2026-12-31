@@ -235,11 +235,13 @@ class InSwapper(nn.Module):
 class DFMIdentityProjection(nn.Module):
     """Source-only contribution to the decoder seed; can be precomputed."""
 
-    def __init__(self, id_dim: int, width: int) -> None:
+    def __init__(self, id_dim: int, width: int, film_channels: tuple[int, ...] = ()) -> None:
         super().__init__()
         self.mapping = WSpaceMap(id_dim)
-        self.to_seed = nn.Linear(id_dim, width, bias=False)
-        self.width = width
+        self.width = width + 2 * sum(film_channels)
+        # One affine produces [seed, gamma16, beta16, gamma32, beta32] in
+        # decode order. Keep the classic seed-only projection bias-free.
+        self.to_seed = nn.Linear(id_dim, self.width, bias=any(film_channels))
 
     def forward(self, identity: Tensor) -> Tensor:
         return self.to_seed(self.mapping(identity))
@@ -269,6 +271,16 @@ class DFMAttributeBottleneck(nn.Module):
         return self.expand(seed.reshape(-1, self.channels, self.resolution, self.resolution))
 
 
+class DFMResidual(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.conv2(F.leaky_relu(self.conv1(x), _DFM_NEGATIVE_SLOPE))
+
+
 class DFM(nn.Module):
     """DFM-inspired global bottleneck with dynamic identity-conditioned decoding."""
 
@@ -282,6 +294,7 @@ class DFM(nn.Module):
         bottleneck_dim: int = 1024,
         base_ch: int = 64,
         max_ch: int = 256,
+        architecture: str = "classic",
     ) -> None:
         super().__init__()
         if base_ch < 2 or max_ch < base_ch or not (1 <= bottleneck_channels <= max_ch) or bottleneck_dim < 1:
@@ -295,12 +308,44 @@ class DFM(nn.Module):
         channels = [min(max_ch, base_ch * 2**i) for i in range(depth + 1)]
         self.img_resolution = img_resolution
         activation = partial(nn.LeakyReLU, negative_slope=_DFM_NEGATIVE_SLOPE)
-        self.from_rgb = FromRGB(img_channels, base_ch, activation=activation)
-        self.encoder = nn.ModuleList(DownSample(channels[i], channels[i + 1], activation=activation) for i in range(depth))
-        self.bottleneck = DFMAttributeBottleneck(channels[-1], bottleneck_resolution, bottleneck_channels, bottleneck_dim)
-        self.identity_projection = DFMIdentityProjection(id_dim, self.bottleneck.width)
-        self.decoder = nn.ModuleList(UpSample(channels[i], channels[i - 1], activation=activation) for i in range(depth, 0, -1))
-        self.to_rgb = ToRGB(base_ch, img_channels, activation=activation)
+        if architecture == "classic":
+            self.from_rgb = FromRGB(img_channels, base_ch, activation=activation)
+            self.encoder = nn.ModuleList(DownSample(channels[i], channels[i + 1], activation=activation) for i in range(depth))
+            self.bottleneck = DFMAttributeBottleneck(channels[-1], bottleneck_resolution, bottleneck_channels, bottleneck_dim)
+            self.identity_projection = DFMIdentityProjection(id_dim, self.bottleneck.width)
+            self.decoder = nn.ModuleList(UpSample(channels[i], channels[i - 1], activation=activation) for i in range(depth, 0, -1))
+            self.to_rgb = ToRGB(base_ch, img_channels, activation=activation)
+            self.film_channels = (0,) * depth
+            rgb_head = self.to_rgb[-1]
+        elif architecture == "residual":
+            # channels at successive encoder outputs (64, 128, 256, 256 for 128px).
+            down = []
+            in_ch = img_channels
+            for i, ch in enumerate(channels[:depth]):
+                k = 5 if i == 0 else 3
+                layers = [nn.Conv2d(in_ch, ch, k, stride=2, padding=k // 2), activation()]
+                if (img_resolution >> (i + 1)) in (16, 32):
+                    layers.append(DFMResidual(ch))
+                down.append(nn.Sequential(*layers))
+                in_ch = ch
+            self.from_rgb, self.encoder = down[0], nn.ModuleList(down[1:])
+            self.bottleneck = DFMAttributeBottleneck(in_ch, bottleneck_resolution, bottleneck_channels, bottleneck_dim)
+            self.decoder = nn.ModuleList()
+            film_channels = []
+            for i, ch in enumerate([*reversed(channels[:depth - 1]), base_ch // 2]):
+                layers = [nn.Conv2d(in_ch, 4 * ch, 3, padding=1), nn.PixelShuffle(2), activation()]
+                use_film = (bottleneck_resolution << (i + 1)) in (16, 32)
+                if use_film:
+                    layers.append(DFMResidual(ch))
+                self.decoder.append(nn.Sequential(*layers))
+                film_channels.append(ch if use_film else 0)
+                in_ch = ch
+            self.film_channels = tuple(film_channels)
+            self.identity_projection = DFMIdentityProjection(id_dim, self.bottleneck.width, self.film_channels)
+            self.to_rgb = rgb_head = nn.Conv2d(in_ch, img_channels, 3, padding=1)
+        else:
+            raise ValueError("DFM architecture must be classic or residual")
+        self.condition_width = self.identity_projection.width
 
         # The no-skip target path must survive both low-contrast and bright
         # inputs. LeakyReLU is positively homogeneous, unlike SiLU whose
@@ -314,8 +359,11 @@ class DFM(nn.Module):
             self.identity_projection.to_seed: 0.5,
             self.bottleneck.from_attributes: 1.0,
             self.bottleneck.expand: 1.0,
-            self.to_rgb[-1]: 0.25,
+            rgb_head: 0.25,
         }
+        for block in self.modules():
+            if isinstance(block, DFMResidual):
+                linear_gains[block.conv2] = 0.1  # initialize close to the identity
         for module in self.modules():
             if isinstance(module, (nn.Conv2d, nn.Linear)):
                 gain = linear_gains.get(module, activation_gain)
@@ -323,14 +371,37 @@ class DFM(nn.Module):
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
 
+        if architecture == "residual":
+            with torch.no_grad():
+                # ICNR: four subpixel phases start from the same kernel.
+                for stage in self.decoder:
+                    weight = stage[0].weight
+                    weight.copy_(weight[::4].repeat_interleave(4, dim=0))
+                # FiLM starts near an identity transform, not a zero gain.
+                projection = self.identity_projection.to_seed
+                offset = self.bottleneck.width
+                for ch in self.film_channels:
+                    if ch:
+                        projection.weight[offset:offset + 2 * ch].mul_(0.02)
+                        projection.bias[offset:offset + ch].fill_(1)
+                        offset += 2 * ch
+
     def forward(self, x: Tensor, id_feat: Tensor, return_resize_in: bool = False) -> Tensor | tuple[Tensor, Tensor]:
-        identity_seed = self.identity_projection(id_feat)
-        result, resized = InSwapper.run_unet(
-            x, img_resolution=self.img_resolution, from_rgb=self.from_rgb,
-            encoder=self.encoder, decoder=self.decoder, to_rgb=self.to_rgb,
-            skip_layers=(), skip_mode="cat",
-            apply_bottleneck=lambda feature: self.bottleneck(feature, identity_seed),
-        )
+        condition = self.identity_projection(id_feat)
+        resized = x if x.shape[-2:] == (self.img_resolution, self.img_resolution) else F.interpolate(
+            x, size=self.img_resolution, mode="bilinear", align_corners=False)
+        feature = self.from_rgb(resized)
+        for block in self.encoder:
+            feature = block(feature)
+        offset = self.bottleneck.width
+        seed = condition if offset == self.condition_width else condition[:, :offset]
+        feature = self.bottleneck(feature, seed)
+        for block, ch in zip(self.decoder, self.film_channels):
+            feature = block(feature)
+            if ch:
+                feature = apply_film(feature, condition[:, offset:offset + 2 * ch])
+                offset += 2 * ch
+        result = self.to_rgb(feature)
         return (result, resized) if return_resize_in else result
 
 
@@ -416,6 +487,7 @@ class Generator(nn.Module):
         bottleneck_resolution: int = 8,
         bottleneck_channels: int = 64,
         bottleneck_dim: int = 1024,
+        architecture: str = "classic",
     ) -> None:
         super().__init__()
         img_channels = 3
@@ -438,12 +510,14 @@ class Generator(nn.Module):
             self.core = DFM(
                 img_resolution=img_resolution, img_channels=img_channels, id_dim=id_dim,
                 bottleneck_resolution=bottleneck_resolution, bottleneck_channels=bottleneck_channels,
-                bottleneck_dim=bottleneck_dim, base_ch=base_ch, max_ch=max_ch,
+                bottleneck_dim=bottleneck_dim, base_ch=base_ch, max_ch=max_ch, architecture=architecture,
             )
             self.network_cfg = common | {
                 "bottleneck_resolution": bottleneck_resolution, "bottleneck_channels": bottleneck_channels,
                 "bottleneck_dim": bottleneck_dim, "base_ch": base_ch, "max_ch": max_ch,
             }
+            if architecture != "classic":
+                self.network_cfg["architecture"] = architecture
         elif type == "stylegan2":
             self.core = StyleGAN2Swap(
                 img_resolution=img_resolution, img_channels=img_channels,

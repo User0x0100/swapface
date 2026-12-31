@@ -34,11 +34,34 @@ def test_dfm_configuration():
     }
     assert _canonical_generator_config(resolved["generator"]) == resolved["generator"]
     assert Generator(**resolved["generator"]).network_cfg == resolved["generator"]
-    for bad in (dict(skip_layers=[]), dict(num_latent=6), dict(img_resolution=12),
+    raw["generator"]["architecture"] = "classic"
+    assert resolve_train_config(raw) == resolved
+    raw["generator"]["architecture"] = "residual"
+    residual = resolve_train_config(raw)["generator"]
+    assert residual == resolved["generator"] | {"architecture": "residual"}
+    assert Generator(**residual).network_cfg == residual
+    for bad in (dict(architecture="unknown"), dict(skip_layers=[]), dict(num_latent=6), dict(img_resolution=12),
                 dict(bottleneck_resolution=16), dict(bottleneck_resolution=3),
                 dict(bottleneck_channels=9), dict(bottleneck_dim=0), dict(id_dim=256)):
         with pytest.raises(ValueError):
             resolve_generator_config({"generator": tiny_config() | bad})
+
+
+def test_residual_dfm_image_and_condition_geometry():
+    model = DFM(img_resolution=128, architecture="residual").eval()
+    shapes = []
+    hooks = [stage.register_forward_hook(lambda _m, _a, y: shapes.append(tuple(y.shape[1:])))
+             for stage in [model.from_rgb, *model.encoder, *model.decoder]]
+    with torch.inference_mode():
+        target = torch.randn(1, 3, 128, 128)
+        source = F.normalize(torch.randn(1, 512), dim=1)
+        output = model(target, source)
+    for hook in hooks:
+        hook.remove()
+    assert shapes == [(64, 64, 64), (128, 32, 32), (256, 16, 16), (256, 8, 8),
+                      (256, 16, 16), (128, 32, 32), (64, 64, 64), (32, 128, 128)]
+    assert model.condition_width == 4096 + 512 + 256
+    assert output.shape == target.shape and torch.isfinite(output).all()
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
@@ -105,9 +128,10 @@ def test_dfm_initial_signal_across_depth_and_exposure(resolution, seed):
             assert param.grad.square().mean().sqrt() > 1e-7
 
 
-def test_dfm_training_and_fullgraph():
+@pytest.mark.parametrize("architecture", ["classic", "residual"])
+def test_dfm_training_and_fullgraph(architecture):
     torch.manual_seed(1)
-    model = Generator(**tiny_config())
+    model = Generator(**tiny_config(), architecture=architecture)
     assert isinstance(model.core, DFM)
     target = torch.randn(2, 3, 16, 16, requires_grad=True)
     ids = F.normalize(torch.randn(2, 512), dim=1).requires_grad_()
@@ -143,8 +167,9 @@ def test_dfm_training_and_fullgraph():
         torch.testing.assert_close(exported.module()(target.detach(), ids.detach()), expected)
 
 
-def test_dfm_checkpoint_and_full_onnx(tmp_path):
-    model = Generator(**tiny_config()).eval()
+@pytest.mark.parametrize("architecture", ["classic", "residual"])
+def test_dfm_checkpoint_and_full_onnx(tmp_path, architecture):
+    model = Generator(**tiny_config(), architecture=architecture).eval()
     path = tmp_path / "dfm.pth"
     torch.save({"version": CHECKPOINT_VERSION, "step": 5, "face_alignment": "ffhq",
                 "net_g": {"network_cfg": model.network_cfg, "state_dict": model.state_dict()},
@@ -169,8 +194,8 @@ def test_dfm_checkpoint_and_full_onnx(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required by Trainer")
-@pytest.mark.parametrize("region_mode", ["full", "face"])
-def test_dfm_shared_trainer_checkpoint_resume(tmp_path, monkeypatch, region_mode):
+@pytest.mark.parametrize(("region_mode", "architecture"), [("full", "classic"), ("face", "classic"), ("face", "residual")])
+def test_dfm_shared_trainer_checkpoint_resume(tmp_path, monkeypatch, region_mode, architecture):
     from swapface.experiment import config_sha256
 
     class Encoder(torch.nn.Module):
@@ -207,7 +232,7 @@ def test_dfm_shared_trainer_checkpoint_resume(tmp_path, monkeypatch, region_mode
 
     monkeypatch.setattr("swapface.train.FaceMasker", Parser)
     raw = tomllib.loads((Path(__file__).parents[1] / "experiments/train.toml").read_text())
-    raw["generator"] = tiny_config() | {"img_resolution": 32}
+    raw["generator"] = tiny_config() | {"img_resolution": 32, "architecture": architecture}
     raw["loss"]["region"] = {"mode": region_mode}
     raw["discriminator"] = {"type": "UNET", "img_resolution": 32, "base_ch": 4}
     raw["train"].update(batch_size=2, precision="fp32", compile_module=False,

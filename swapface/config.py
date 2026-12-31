@@ -8,7 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_serializer, model_validator
 
 from losses import MIN_IDENTITY_TRANSITION_WIDTH, gaussian_blur_parameters, get_vgg_layer_names
 from misc.models.face_mask import FACE_PARSING_NUM_CLASSES
@@ -305,6 +305,7 @@ class InSwapperGeneratorConfig(_StrictModel):
 
 class DFMGeneratorConfig(_StrictModel):
     type: Literal["dfm"] = "dfm"
+    architecture: Literal["classic", "residual"] = "classic"
     img_resolution: PositiveInt = 512
     id_dim: Literal[512] = 512
     bottleneck_resolution: PositiveInt = 8
@@ -312,6 +313,14 @@ class DFMGeneratorConfig(_StrictModel):
     bottleneck_dim: PositiveInt = 1024
     base_ch: Annotated[int, Field(ge=2)] = 64
     max_ch: Annotated[int, Field(ge=2)] = 256
+
+    @model_serializer(mode="wrap")
+    def _canonical(self, handler):
+        result = handler(self)
+        # Absent in existing immutable run configs and their resume hashes.
+        if self.architecture == "classic":
+            result.pop("architecture", None)
+        return result
 
     @model_validator(mode="after")
     def _check_geometry(self) -> DFMGeneratorConfig:

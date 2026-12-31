@@ -7,7 +7,7 @@
 `[generator].type` 有三个选项：
 
 - `inswapper`：完整分辨率 U-Net。`FromRGB → Encoder → LatentBlock → Decoder → ToRGB`；Bottleneck 使用 `WSpaceMap + IDInject/FiLM`：L2 归一化身份向量先乘以 `sqrt(id_dim)` 恢复单位 RMS，再通过固定 `Linear(id_dim, id_dim) → SiLU → Linear(id_dim, id_dim)`（无残差，权重采用 PyTorch 默认初始化，偏置零初始化）生成共享 W，各 FiLM 使用独立仿射层从同一 W 生成 gamma/beta，直接计算 `x * gamma + beta`，不执行实例归一化。每个 IDInject 的两次卷积输出均先进行逐样本 CHW RMS 归一化（无可学习参数、FP32 计算、eps=1e-5），再进行 FiLM；主残差通路不归一化。这样残差增量的 RMS 由最后一组 FiLM 的 gamma/beta 决定，而不随输入幅值成比例增长。`latent_resolution` 控制瓶颈分辨率，`num_latent` 控制身份残差块数量，`base_ch/max_ch` 控制各分辨率通道。`skip_mode = "cat" | "add"`；`skip_layers` 按 Decoder 从瓶颈向外、从 0 开始编号。空数组禁用跨级连接，最后一层是 FromRGB 与最高分辨率 Decoder 输出的融合。`latent_resolution >= 2`（Bottleneck 的反射填充卷积要求空间尺寸至少为 2）；仅缓存实际启用的 Skip 特征。
-- `dfm`：DFM 风格的全局属性瓶颈，复用 InSwapper 的 CNN Encoder/Decoder，不使用跨级 Skip 或 IDInject 残差块。Encoder 特征经 1×1 卷积压缩通道、Flatten、Linear 得到全局属性向量；属性投影与独立身份投影相加后激活并恢复空间特征，由共享 Decoder 生成完整 RGB。身份投影等价于拼接后线性变换的身份部分，可在服务端预计算。
+- `dfm`：DFM 风格的全局属性瓶颈，默认复用 InSwapper 的 CNN Encoder/Decoder；可用独立的残差编解码器。两种结构均不使用跨级 Skip。Encoder 特征经 1×1 卷积压缩通道、Flatten、Linear 得到全局属性向量；属性投影与独立身份投影相加后激活并恢复空间特征，由共享 Decoder 生成完整 RGB。身份投影等价于拼接后线性变换的身份部分，可在服务端预计算。
 - `stylegan2`：直接生成完整分辨率 RGB，维持 StyleSwap Target 编码和多分辨率注入。参数：`w_dim`、`mapping_layers`、`start_resolution`、`channels`、`target_inject_mode`、`target_inject_layers`。可选 `mask_enabled`、`mask_noise_blank_level`、`mask_guidance_epsilon`、`mask_guidance_interpolation`。
 
 `cat` 在对应 Decoder 层的上采样完成后与同分辨率 Encoder 特征按通道拼接，后续层的 `in_channels` 自动匹配；`add` 进行逐元素相加。没有 AAD、额外权重门控或隐藏的通道投影。 IDInject 的第一组 FiLM 保持 Gamma/Beta 权重标准差 0.01、Gamma 偏置 1；第二组采用 Gamma 权重标准差 0.01、偏置 0.1，Beta 权重标准差 0.01、偏置 0，以减小初始残差增益。Cat Skip 的消费卷积仅在初始化时将 Skip 输入通道权重乘以 0.1（分辨率不超过 64）或 0.25（更高分辨率）；Decoder 输入通道及 add 模式保持原初始化。
@@ -27,6 +27,8 @@ bottleneck_dim = 1024
 base_ch = 64
 max_ch = 256
 ```
+
+**轻量残差编解码器**：在上面的 `[generator]` 中加入 `architecture = "residual"`，使用 `new` 新建训练；省略该字段或填 `"classic"` 完全保留旧结构、配置散列及检查点。128 像素时，图像路径先用 5×5 stride-2 卷积到 64²，之后用 3×3 stride-2 到 32²、16²、8²；每次解码用 3×3 卷积 + PixelShuffle ×2，上采样至 16²、32²、64²、128²（256、128、64、32 通道），最后用线性 3×3 输出 RGB。编码、解码经过 16²、32² 时各有残差块；解码的这两个尺度还接收单独的 FiLM。拆分导出时服务端预计算全部身份条件：本例为 4096 维 seed + 512 维 FiLM16 + 256 维 FiLM32 = 4864 维。其他尺寸按实际经过的解码级计算，取导出清单 `condition_width`。不能沿用经典版已经编码的身份，或将旧权重当作新架构续训。
 
 目标图像必须通过全局瓶颈，源身份可在每次推理时独立切换。DFM 的属性编码器、全局瓶颈与解码器采用 LeakyReLU（负半轴斜率 0.2），按 fan-in 使用与激活匹配的 Kaiming 增益及零偏置，避免深层 SiLU 对低幅值信号的累积衰减与高幅值信号的放大；身份 WSpaceMap 仍使用 SiLU，身份投影及最终 RGB 保留较低的初始化增益。不增加归一化、额外推理运算或配置项，不改变 InSwapper。身份输入固定为 512 维。该设计减少空间特征直接泄漏，但不保证身份与属性自动解耦；仍使用原训练损失和采样机制。DFM 与现有 InSwapper 的权重结构不同，需新建 Run，不改变旧模型的 Resume 语义。
 

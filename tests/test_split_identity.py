@@ -43,12 +43,12 @@ class FakeEncoder(nn.Module):
         return F.normalize(self.backbone(image.mean((2, 3))), dim=1)
 
 
-def _generator(generator_type: str) -> Generator:
+def _generator(generator_type: str, architecture: str = "classic") -> Generator:
     common = {"img_resolution": 16, "id_dim": 512, "type": generator_type}
     if generator_type == "inswapper":
         common.update(latent_resolution=4, num_latent=2, base_ch=4, max_ch=8, skip_mode="cat", skip_layers=[0, 1])
     elif generator_type == "dfm":
-        common.update(bottleneck_resolution=4, bottleneck_channels=4, bottleneck_dim=16, base_ch=4, max_ch=8)
+        common.update(architecture=architecture, bottleneck_resolution=4, bottleneck_channels=4, bottleneck_dim=16, base_ch=4, max_ch=8)
     else:
         common.update(w_dim=32, mapping_layers=1, start_resolution=4, channels=[8, 16])
     model = Generator(**common).eval()
@@ -56,8 +56,8 @@ def _generator(generator_type: str) -> Generator:
     return model
 
 
-def _run_pair(generator_type: str, root: Path) -> None:
-    model = _generator(generator_type)
+def _run_pair(generator_type: str, root: Path, architecture: str = "classic") -> None:
+    model = _generator(generator_type, architecture)
     if generator_type == "stylegan2":
         # Exercise Target feature concatenation, not only the zero-gain initial state.
         with torch.no_grad():
@@ -79,7 +79,7 @@ def _run_pair(generator_type: str, root: Path) -> None:
             expected = torch.cat([linear(w) for linear in server.projection.mapping.linears], dim=1)
             torch.testing.assert_close(server.projection(identity_probe), expected)
     elif generator_type == "dfm":
-        assert server.projection.condition_width == 4 * 4 * 4
+        assert server.projection.condition_width == 4 * 4 * 4 + (2 * 2 if architecture == "residual" else 0)
         assert set(name for name, module in client.named_modules() if isinstance(module, nn.Linear)) == {
             "core.bottleneck.to_attributes.0", "core.bottleneck.from_attributes"
         }
@@ -311,6 +311,7 @@ def main() -> None:
             print(f"Testing split export: {generator_type}", flush=True)
             _run_pair(generator_type, Path(tmp))
             _test_nchw_pair(Path(tmp), generator_type)
+        _run_pair("dfm", Path(tmp), "residual")
     print("PASS: split InSwapper/StyleGAN2/DFM model parity, ONNX export, and ORT execution")
 
 

@@ -32,9 +32,9 @@ def config(checkpoint):
     return raw
 
 
-def make_base(path, generator_type="inswapper"):
+def make_base(path, generator_type="inswapper", architecture="classic"):
     if generator_type == "dfm":
-        model = Generator(type="dfm", img_resolution=16, bottleneck_resolution=4,
+        model = Generator(type="dfm", architecture=architecture, img_resolution=16, bottleneck_resolution=4,
                           bottleneck_channels=4, bottleneck_dim=16, base_ch=4, max_ch=8)
     else:
         model = Generator(img_resolution=16, latent_resolution=4, base_ch=4, max_ch=8, num_latent=1)
@@ -132,9 +132,9 @@ class SyntheticLoader:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required by Trainer")
-@pytest.mark.parametrize("generator_type", ["inswapper", "dfm"])
+@pytest.mark.parametrize(("generator_type", "architecture"), [("inswapper", "classic"), ("dfm", "classic"), ("dfm", "residual")])
 @pytest.mark.parametrize("region_mode", ["full", "face"])
-def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch, generator_type, region_mode):
+def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch, generator_type, architecture, region_mode):
     monkeypatch.setattr("swapface.train.IDEncoder", SyntheticEncoder)
     monkeypatch.setattr("losses.identity.IDEncoder", SyntheticEncoder)
     monkeypatch.setattr("swapface.train.TrainingDataLoader", SyntheticLoader)
@@ -151,7 +151,7 @@ def test_shared_trainer_updates_only_hq_and_resumes(tmp_path, monkeypatch, gener
 
     monkeypatch.setattr("swapface.train.FaceMasker", Parser)
     base_path = tmp_path / "base.pth"
-    base = make_base(base_path, generator_type)
+    base = make_base(base_path, generator_type, architecture)
     class SyntheticVGG(nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
