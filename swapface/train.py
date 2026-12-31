@@ -259,6 +259,15 @@ def _compose_loss_region(image: Tensor, reference: Tensor, mask: Tensor | None) 
     return torch.lerp(reference, torch.where(mask > 0, image.float(), reference), mask)
 
 
+def _discriminator_input(image: Tensor, mask: Tensor | None) -> Tensor:
+    """Give both classes the same neutral background (RGB 0 in [-1, 1])."""
+    if mask is None:
+        return image
+    mask = mask.detach().float()
+    # Ignore even nonfinite values in unsupervised pixels.
+    return torch.where(mask > 0, image.float(), 0.0) * mask
+
+
 def _region_spatial_mean(loss: Tensor, mask: Tensor | None) -> Tensor:
     """Reduce an already spatially weighted RGB loss, normalized by mask area."""
     result = loss.flatten(1).mean(dim=1)
@@ -724,16 +733,16 @@ class Trainer:
         return self.enable_r1_loss and not isinstance(self.net_d, UNetDiscriminatorSN) and self.completed_step % self.r1_reg_step == 0
 
     def _discriminator_loss(self, fake: Tensor, real: Tensor, region_mask: Tensor | None = None) -> Tensor:
-        fake = _compose_loss_region(fake.detach(), real, region_mask)
+        fake = _discriminator_input(fake.detach(), region_mask)
         if self._is_r1_step():
             r1_bf16 = torch.version.hip is not None and self.amp_dtype == torch.bfloat16 and isinstance(self.net_d, FIRMinibatchStdDiscriminator)
             with autocast(device_type="cuda", dtype=torch.bfloat16, enabled=r1_bf16):
-                fake_score = self.net_d(fake.detach().float())
+                fake_score = self.net_d(fake.float())
                 real_img = real.detach().float().requires_grad_(True)
                 r1_discriminator = self.r1_matmul_discriminator if self.r1_matmul_discriminator is not None else self.net_d
                 # Differentiate w.r.t. the original real image, not its already
                 # composited value, so R1 has the identical spatial support.
-                real_score = r1_discriminator(_compose_loss_region(real_img, real_img, region_mask))
+                real_score = r1_discriminator(_discriminator_input(real_img, region_mask))
                 adv = self.d_loss(fake_score, real_score)
                 r1_raw = r1_reg_loss(real_score, real_img, gamma=self.r1_gamma)
                 r1 = r1_raw * self.r1_reg_step
@@ -742,7 +751,8 @@ class Trainer:
             total = adv + r1
         else:
             with autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled):
-                scores = self.train_d(torch.cat((fake.detach(), real.detach()), dim=0), True)
+                real = _discriminator_input(real.detach(), region_mask)
+                scores = self.train_d(torch.cat((fake, real), dim=0), True)
                 fake_score, real_score = scores.chunk(2, dim=0)
                 adv = self.d_loss(fake_score, real_score)
             total = adv
@@ -917,11 +927,11 @@ class Trainer:
             hq_input=hq_input,
             region_mask=region_mask,
         )
-        supervised = _compose_loss_region(fake, ctx.target, ctx.region_mask)
+        d_fake = _discriminator_input(fake, ctx.region_mask)
         if self.enable_wfm_loss:
-            score, fake_features = self.train_d(supervised, False, True)
+            score, fake_features = self.train_d(d_fake, False, True)
         else:
-            score = self.train_d(supervised)
+            score = self.train_d(d_fake)
         total = self.gan_loss(score)
         self.log("gan_loss", total)
 
@@ -936,7 +946,7 @@ class Trainer:
 
         if self.enable_wfm_loss:
             with torch.no_grad():
-                _, real_features = self.train_d(ctx.target, False, True)
+                _, real_features = self.train_d(_discriminator_input(ctx.target, ctx.region_mask), False, True)
             wfm = self.wfm_loss(fake_features, real_features)
             self.log("wfm_loss", wfm)
             total = total + wfm
@@ -945,7 +955,9 @@ class Trainer:
         self.log("id_loss", id_loss)
         total = total + id_loss
 
+        supervised = None
         if self._has_geometry_loss():
+            supervised = _compose_loss_region(fake, ctx.target, ctx.region_mask)
             restored = self._restore_for_geometry_loss(supervised, tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
             if self.enable_gaze_loss:
                 gaze = self.gaze_loss_forward(restored, ctx.canonical)
@@ -964,7 +976,7 @@ class Trainer:
             total = total + range_loss
 
         if self.enable_vgg_loss or self.enable_l1_loss:
-            if ctx.hq_input is None:
+            if ctx.hq_input is None and supervised is not None:
                 comparison, reference, comparison_mask = supervised, ctx.target, ctx.region_mask
             else:
                 comparison, reference, comparison_mask = self._reconstruction_inputs(fake, ctx)
@@ -1087,24 +1099,25 @@ class Trainer:
             rows.append((label, heat))
             grads.append(grad)
 
-        def supervised(x: Tensor) -> Tensor:
-            return _compose_loss_region(x, ctx.target, ctx.region_mask)
+        def d_input(x: Tensor) -> Tensor:
+            return _discriminator_input(x, ctx.region_mask)
 
         was_training = self.net_d.training
         self.net_d.eval()
         try:
-            add("GAN GRAD", lambda x: self.gan_loss(self.net_d(supervised(x))))
+            add("GAN GRAD", lambda x: self.gan_loss(self.net_d(d_input(x))))
             if self.enable_wfm_loss:
                 with torch.no_grad():
-                    _, teacher_features = self.net_d(ctx.target, False, True)
-                add("WFM GRAD", lambda x: self.wfm_loss(self.net_d(supervised(x), False, True)[1], teacher_features))
+                    _, teacher_features = self.net_d(d_input(ctx.target), False, True)
+                add("WFM GRAD", lambda x: self.wfm_loss(self.net_d(d_input(x), False, True)[1], teacher_features))
         finally:
             self.net_d.train(was_training)
 
         add("ID GRAD", lambda x: self._compute_id_loss(x, ctx, log_threshold=False))
 
         def restore_fn(x: Tensor) -> Tensor:
-            return self._restore_for_geometry_loss(supervised(x), tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
+            supervised = _compose_loss_region(x, ctx.target, ctx.region_mask)
+            return self._restore_for_geometry_loss(supervised, tuple(ctx.canonical.shape[-2:]), ctx.restore_grid)
 
         if self.enable_gaze_loss:
             add("GAZE GRAD", lambda x: self.gaze_loss_forward(restore_fn(x), ctx.canonical))

@@ -377,8 +377,13 @@ def test_every_rgb_loss_and_preview_has_exact_mask_gradient(hq, dtype, monkeypat
     same = torch.ones(2, dtype=torch.bool)
     source_id = torch.randn(2, 108)
     teacher = torch.rand(2, 3, 4, 4) * 2 - 1 if hq else None
+    d_inputs = []
+    trainer.net_d.register_forward_pre_hook(lambda _, args: d_inputs.append(args[0].detach()))
     total = trainer._generator_loss(fake, target, canonical, theta, same, source_id,
                                     None, gate, None, None, hq_input=teacher, region_mask=mask)
+    d_fake, d_real = fake.detach().float() * mask, target * mask
+    torch.testing.assert_close(d_inputs[0], d_fake)
+    torch.testing.assert_close(d_inputs[1], d_real)
     outside = (mask == 0).expand_as(fake)
     names = {"gan_loss": "GAN GRAD", "wfm_loss": "WFM GRAD", "id_loss": "ID GRAD",
              "gaze_loss": "GAZE GRAD", "smirk_pose_loss": "SMIRK GRAD", "l1_loss": "L1 GRAD",
@@ -408,13 +413,52 @@ def test_every_rgb_loss_and_preview_has_exact_mask_gradient(hq, dtype, monkeypat
     trainer.log = lambda name, value: metrics.update({name: value})
     trainer._generator_loss(full_fake, target, canonical, theta, same, source_id,
                             None, gate, None, None, hq_input=teacher, region_mask=mask)
+    d_inputs.clear()
     trainer._sample_grad_maps(fake, target, canonical, theta, same, source_id, None,
                               gate, None, None, hq_input=teacher, region_mask=mask)
+    for actual, expected in zip(d_inputs, (d_fake, d_real, d_fake), strict=True):
+        torch.testing.assert_close(actual, expected)
     assert set(captured) == set(names.values())
     for name, label in names.items():
         grad, = torch.autograd.grad(metrics[name], full_fake, retain_graph=True)
         torch.testing.assert_close(captured[label], grad)
         assert captured[label][outside].count_nonzero() == 0
+
+
+@pytest.mark.parametrize(
+    "hq,geometry,reconstruction,expected_composites",
+    [(False, False, False, 1), (True, False, True, 2),
+     (False, False, True, 2), (False, True, True, 2), (True, True, True, 3)],
+)
+def test_generator_only_composes_context_when_consumed(
+    hq, geometry, reconstruction, expected_composites, monkeypatch
+):
+    trainer = _loss_trainer()
+    trainer.enable_gaze_loss = trainer.enable_smirk_loss = geometry
+    trainer.enable_vgg_loss = trainer.enable_l1_loss = reconstruction
+    trainer.log = lambda *_: None
+    target = torch.rand(2, 3, 8, 8) * 2 - 1
+    fake = torch.rand_like(target).requires_grad_()
+    mask = torch.rand(2, 1, 8, 8)
+    same = torch.ones(2, dtype=torch.bool)
+    source_id = torch.randn(2, 108)
+    teacher = torch.rand(2, 3, 4, 4) if hq else None
+    calls = 0
+
+    def compose(image, reference, mask):
+        nonlocal calls
+        calls += 1
+        return _compose_loss_region(image, reference, mask)
+
+    monkeypatch.setattr("swapface.train._compose_loss_region", compose)
+    loss = trainer._generator_loss(
+        fake, target, target, None, same, source_id, None, None, None, None,
+        hq_input=teacher, region_mask=mask,
+    )
+    assert torch.isfinite(loss)
+    # ID always consumes one composition. Geometry and non-HQ reconstruction
+    # share another if enabled, while HQ reconstruction needs its clamped input.
+    assert calls == expected_composites
 
 
 def test_hq_partial_cells_reference_and_l1_area_normalization():
@@ -440,7 +484,7 @@ def test_hq_partial_cells_reference_and_l1_area_normalization():
     torch.testing.assert_close(_region_spatial_mean(mask.expand_as(fake), mask), torch.ones(1))
 
 
-def test_discriminator_composition_and_r1_effective_support():
+def test_discriminator_neutral_background_and_r1_effective_support():
     trainer = Trainer.__new__(Trainer)
     trainer.net_d = trainer.train_d = _Discriminator()
     trainer.r1_matmul_discriminator = None
@@ -458,16 +502,19 @@ def test_discriminator_composition_and_r1_effective_support():
     real = torch.rand_like(fake)
     mask = torch.zeros(2, 1, 4, 4)
     mask[:, :, :2, :2] = .5
+    expected_fake, expected_real = fake.detach() * mask, real * mask
+    with torch.no_grad():
+        fake[..., -1, -1] = float("nan")
     loss = trainer._discriminator_loss(fake, real, mask)
     expected = (mask.square().flatten(1).sum(dim=1) * 3 * trainer.net_d.weight.square()).mean()
     torch.testing.assert_close(metrics["r1_loss_raw"], expected)
-    torch.testing.assert_close(images[0], _compose_loss_region(fake, real, mask))
-    torch.testing.assert_close(images[1], real)
+    torch.testing.assert_close(images[0], expected_fake)
+    torch.testing.assert_close(images[1], expected_real)
     loss.backward()
     assert fake.grad is None and trainer.net_d.weight.grad is not None
     trainer._is_r1_step = lambda: False
     trainer._discriminator_loss(fake, real, mask)
-    torch.testing.assert_close(images[-1], torch.cat((_compose_loss_region(fake, real, mask), real)))
+    torch.testing.assert_close(images[-1], torch.cat((expected_fake, expected_real)))
 
 
 @pytest.mark.parametrize("kind", ["inswapper", "dfm", "stylegan2"])
