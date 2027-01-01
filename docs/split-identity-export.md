@@ -39,7 +39,7 @@ onnx_export/
 - 默认 NHWC，也可指定 `--nchw`。`B` 为导出时固定 batch，`D` 取决于生成器架构，以 manifest 的 `condition_width` 为准；身份条件始终 `[B,D]`，与图像布局无关。
 - InSwapper 条件拼接：依次遍历 Bottleneck `latent_space.layers`，每层 `film0` 后接 `film1`，每个 FiLM 先 gamma 后 beta；客户端在每次残差卷积后执行逐样本 CHW RMS 归一化（FP32 计算、无可学习参数、eps=1e-5），再应用 `x * gamma + beta`，不执行实例归一化。条件排列和宽度不变；生成器 ID 纳入残差归一化语义，旧模型与新模型应重新成对导出。
 - DFM 的 `classic`（默认）条件仅包含 Decoder Seed 中独立的身份贡献，宽度为 `bottleneck_resolution² × bottleneck_channels`。客户端与目标属性投影相加后恢复空间特征。
-- DFM 的 `residual` 条件先包含相同布局的 Seed，再按解码顺序拼接实际经过的 16²、32² FiLM 级，每级先 gamma 后 beta，额外宽度为这些级的通道数之和的两倍。例如 128²、`bottleneck_resolution = 8`、`bottleneck_channels = 64`、`base_ch = 64`、`max_ch = 256` 时，`classic` 为 4096 维，`residual` 依次为 Seed（4096）+ FiLM16（512）+ FiLM32（256），共 4864 维。协议版本不变，但两种架构的模型及身份条件不可混用；消费端以导出 manifest 的 `condition_width` 为准，不自行假定固定宽度。
+- DFM 的 `residual` 条件先包含相同布局的 Seed，再按解码顺序拼接瓶颈上方至多两个中间级的 FiLM（不含 RGB 输出尺度），每级先 gamma 后 beta，额外宽度为这些级的通道数之和的两倍。例如 128²、`bottleneck_resolution = 8`、`bottleneck_channels = 64`、`base_ch = 64`、`max_ch = 256` 时，`classic` 为 4096 维，`residual` 依次为 Seed（4096）+ FiLM16（512）+ FiLM32（256），共 4864 维。协议版本不变，但两种架构的模型及身份条件不可混用；消费端以导出 manifest 的 `condition_width` 为准，不自行假定固定宽度。
 - StyleGAN2 条件拼接：`conv_first`、`to_rgb_first`，然后每个 Stage 的 `conv0`、`conv1`、`to_rgb`，与 Target 注入方式无关。
 - 对同一身份和生成器，`identity_condition` 可缓存并复用；切换身份或模型需重新生成。
 

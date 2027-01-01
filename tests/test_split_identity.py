@@ -79,7 +79,7 @@ def _run_pair(generator_type: str, root: Path, architecture: str = "classic") ->
             expected = torch.cat([linear(w) for linear in server.projection.mapping.linears], dim=1)
             torch.testing.assert_close(server.projection(identity_probe), expected)
     elif generator_type == "dfm":
-        assert server.projection.condition_width == 4 * 4 * 4 + (2 * 2 if architecture == "residual" else 0)
+        assert server.projection.condition_width == 4 * 4 * 4 + (2 * 4 if architecture == "residual" else 0)
         assert set(name for name, module in client.named_modules() if isinstance(module, nn.Linear)) == {
             "core.bottleneck.to_attributes.0", "core.bottleneck.from_attributes"
         }

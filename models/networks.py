@@ -239,8 +239,8 @@ class DFMIdentityProjection(nn.Module):
         super().__init__()
         self.mapping = WSpaceMap(id_dim)
         self.width = width + 2 * sum(film_channels)
-        # One affine produces [seed, gamma16, beta16, gamma32, beta32] in
-        # decode order. Keep the classic seed-only projection bias-free.
+        # Pack the seed, then each stage's (gamma, beta) in decode order.
+        # Keep the classic seed-only projection bias-free.
         self.to_seed = nn.Linear(id_dim, self.width, bias=any(film_channels))
 
     def forward(self, identity: Tensor) -> Tensor:
@@ -277,8 +277,22 @@ class DFMResidual(nn.Module):
         self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
         self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
 
-    def forward(self, x: Tensor) -> Tensor:
-        return x + self.conv2(F.leaky_relu(self.conv1(x), _DFM_NEGATIVE_SLOPE))
+    def forward(self, x: Tensor, gamma_beta: Tensor | None = None) -> Tensor:
+        h = self.conv1(x)
+        if gamma_beta is not None:
+            h = apply_film(h, gamma_beta)
+        return x + self.conv2(F.leaky_relu(h, _DFM_NEGATIVE_SLOPE))
+
+
+class DFMUpStage(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, *, conditioned: bool) -> None:
+        super().__init__()
+        self.expand = nn.Conv2d(in_ch, 4 * out_ch, 3, padding=1)
+        self.residual = DFMResidual(out_ch) if conditioned else None
+
+    def forward(self, x: Tensor, gamma_beta: Tensor | None = None) -> Tensor:
+        x = F.leaky_relu(F.pixel_shuffle(self.expand(x), 2), _DFM_NEGATIVE_SLOPE)
+        return self.residual(x, gamma_beta) if self.residual is not None else x
 
 
 class DFM(nn.Module):
@@ -319,12 +333,14 @@ class DFM(nn.Module):
             rgb_head = self.to_rgb[-1]
         elif architecture == "residual":
             # channels at successive encoder outputs (64, 128, 256, 256 for 128px).
+            # First two levels above the seed, excluding the RGB resolution.
+            coarse_levels = range(1, min(depth, 3))
             down = []
             in_ch = img_channels
             for i, ch in enumerate(channels[:depth]):
                 k = 5 if i == 0 else 3
                 layers = [nn.Conv2d(in_ch, ch, k, stride=2, padding=k // 2), activation()]
-                if (img_resolution >> (i + 1)) in (16, 32):
+                if depth - i - 1 in coarse_levels:
                     layers.append(DFMResidual(ch))
                 down.append(nn.Sequential(*layers))
                 in_ch = ch
@@ -333,11 +349,8 @@ class DFM(nn.Module):
             self.decoder = nn.ModuleList()
             film_channels = []
             for i, ch in enumerate([*reversed(channels[:depth - 1]), base_ch // 2]):
-                layers = [nn.Conv2d(in_ch, 4 * ch, 3, padding=1), nn.PixelShuffle(2), activation()]
-                use_film = (bottleneck_resolution << (i + 1)) in (16, 32)
-                if use_film:
-                    layers.append(DFMResidual(ch))
-                self.decoder.append(nn.Sequential(*layers))
+                use_film = i + 1 in coarse_levels
+                self.decoder.append(DFMUpStage(in_ch, ch, conditioned=use_film))
                 film_channels.append(ch if use_film else 0)
                 in_ch = ch
             self.film_channels = tuple(film_channels)
@@ -375,7 +388,7 @@ class DFM(nn.Module):
             with torch.no_grad():
                 # ICNR: four subpixel phases start from the same kernel.
                 for stage in self.decoder:
-                    weight = stage[0].weight
+                    weight = stage.expand.weight
                     weight.copy_(weight[::4].repeat_interleave(4, dim=0))
                 # FiLM starts near an identity transform, not a zero gain.
                 projection = self.identity_projection.to_seed
@@ -397,10 +410,11 @@ class DFM(nn.Module):
         seed = condition if offset == self.condition_width else condition[:, :offset]
         feature = self.bottleneck(feature, seed)
         for block, ch in zip(self.decoder, self.film_channels):
-            feature = block(feature)
             if ch:
-                feature = apply_film(feature, condition[:, offset:offset + 2 * ch])
+                feature = block(feature, condition[:, offset:offset + 2 * ch])
                 offset += 2 * ch
+            else:
+                feature = block(feature)
         result = self.to_rgb(feature)
         return (result, resized) if return_resize_in else result
 

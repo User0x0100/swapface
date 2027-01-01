@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from models.networks import DFM, Generator
+from models.networks import DFM, DFMResidual, Generator
 from swapface.config import resolve_train_config, resolve_generator_config
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.export import export_swapface
@@ -64,12 +64,39 @@ def test_residual_dfm_image_and_condition_geometry():
     assert output.shape == target.shape and torch.isfinite(output).all()
 
 
+@pytest.mark.parametrize(("seed_res", "img_res", "expected"), [
+    (4, 64, [8, 16]), (16, 128, [32, 64]), (8, 32, [16]), (8, 16, []),
+])
+def test_residual_dfm_uses_mirrored_intermediate_scales(seed_res, img_res, expected):
+    model = DFM(img_resolution=img_res, bottleneck_resolution=seed_res, bottleneck_channels=4,
+                bottleneck_dim=16, base_ch=4, max_ch=8, architecture="residual")
+    encoder = [model.from_rgb, *model.encoder]
+    assert [img_res >> i for i, block in enumerate(encoder, 1)
+            if isinstance(block[-1], DFMResidual)] == expected[::-1]
+    assert [seed_res << i for i, stage in enumerate(model.decoder, 1)
+            if stage.residual is not None] == expected
+    assert [seed_res << i for i, width in enumerate(model.film_channels, 1) if width] == expected
+
+
+def test_decoder_film_conditions_only_the_residual_branch_before_activation():
+    model = DFM(img_resolution=16, bottleneck_resolution=4, bottleneck_channels=4,
+                bottleneck_dim=16, base_ch=4, max_ch=8, architecture="residual")
+    stage = model.decoder[0]
+    x = torch.randn(2, stage.expand.in_channels, 4, 4)
+    gamma, beta = torch.randn(2, 2, model.film_channels[0]).unbind()
+    skip = F.leaky_relu(F.pixel_shuffle(stage.expand(x), 2), 0.2)
+    h = stage.residual.conv1(skip) * gamma[:, :, None, None] + beta[:, :, None, None]
+    expected = skip + stage.residual.conv2(F.leaky_relu(h, 0.2))
+    torch.testing.assert_close(stage(x, torch.cat([gamma, beta], dim=1)), expected)
+
+
+@pytest.mark.parametrize("architecture", ["classic", "residual"])
 @pytest.mark.parametrize("seed", [0, 1, 2])
-def test_dfm_initial_attribute_signal(seed):
+def test_dfm_initial_attribute_signal(architecture, seed):
     # Real 128px configuration, not just a shallow toy network. Use both
     # independent pixels and spatially correlated inputs in the valid RGB range.
     torch.manual_seed(seed)
-    model = DFM(img_resolution=128)
+    model = DFM(img_resolution=128, architecture=architecture)
     for size in (128, 16):
         target = torch.rand(2, 3, size, size) * 2 - 1
         if size != 128:
@@ -89,14 +116,15 @@ def test_dfm_initial_attribute_signal(seed):
         assert torch.isfinite(grad).all() and grad.square().mean().sqrt() > 1e-7
 
 
+@pytest.mark.parametrize("architecture", ["classic", "residual"])
 @pytest.mark.parametrize("resolution", [128, 256, 512])
 @pytest.mark.parametrize("seed", [0, 3, 8])
-def test_dfm_initial_signal_across_depth_and_exposure(resolution, seed):
+def test_dfm_initial_signal_across_depth_and_exposure(architecture, resolution, seed):
     if resolution > 128 and not torch.cuda.is_available():
         pytest.skip("Full-width high-resolution activation/gradient stress requires GPU")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(seed)
-    model = DFM(img_resolution=resolution).to(device)
+    model = DFM(img_resolution=resolution, architecture=architecture).to(device)
     ids = F.normalize(torch.randn(2, 512, device=device), dim=1)
     texture = F.interpolate(torch.rand(2, 3, 8, 8, device=device) * 2 - 1,
                             size=resolution, mode="bilinear", align_corners=False)
