@@ -233,15 +233,16 @@ class InSwapper(nn.Module):
 
 
 class DFMIdentityProjection(nn.Module):
-    """Source-only contribution to the decoder seed; can be precomputed."""
+    """All source-only identity conditions in one precomputable projection."""
 
-    def __init__(self, id_dim: int, width: int, film_channels: tuple[int, ...] = ()) -> None:
+    def __init__(self, id_dim: int, width: int, film_channels: tuple[int, ...] = (),
+                 attribute_width: int = 0) -> None:
         super().__init__()
         self.mapping = WSpaceMap(id_dim)
-        self.width = width + 2 * sum(film_channels)
-        # Pack the seed, then each stage's (gamma, beta) in decode order.
+        # Seed, decoder (gamma, beta) pairs in decode order, then attribute gamma delta.
+        self.width = width + 2 * sum(film_channels) + attribute_width
         # Keep the classic seed-only projection bias-free.
-        self.to_seed = nn.Linear(id_dim, self.width, bias=any(film_channels))
+        self.to_seed = nn.Linear(id_dim, self.width, bias=bool(attribute_width or any(film_channels)))
 
     def forward(self, identity: Tensor) -> Tensor:
         return self.to_seed(self.mapping(identity))
@@ -263,10 +264,10 @@ class DFMAttributeBottleneck(nn.Module):
         self.from_attributes = nn.Linear(bottleneck_dim, self.width)
         self.expand = nn.Conv2d(bottleneck_channels, channels, 1)
 
-    def forward(self, feature: Tensor, identity_seed: Tensor) -> Tensor:
+    def forward(self, feature: Tensor, identity_seed: Tensor, gamma_delta: Tensor | None = None) -> Tensor:
         attributes = self.to_attributes(self.compress(feature).flatten(1))
-        # Exactly equivalent to a Linear applied to concat(attributes, mapped_id),
-        # factored so the identity-only projection can stay on the server.
+        if gamma_delta is not None:
+            attributes = attributes * (1 + gamma_delta)
         seed = F.leaky_relu(self.from_attributes(attributes) + identity_seed, _DFM_NEGATIVE_SLOPE)
         return self.expand(seed.reshape(-1, self.channels, self.resolution, self.resolution))
 
@@ -354,11 +355,12 @@ class DFM(nn.Module):
                 film_channels.append(ch if use_film else 0)
                 in_ch = ch
             self.film_channels = tuple(film_channels)
-            self.identity_projection = DFMIdentityProjection(id_dim, self.bottleneck.width, self.film_channels)
+            self.identity_projection = DFMIdentityProjection(id_dim, self.bottleneck.width, self.film_channels, bottleneck_dim)
             self.to_rgb = rgb_head = nn.Conv2d(in_ch, img_channels, 3, padding=1)
         else:
             raise ValueError("DFM architecture must be classic or residual")
         self.condition_width = self.identity_projection.width
+        self.attribute_gamma_offset = self.condition_width - bottleneck_dim if architecture == "residual" else None
 
         # The no-skip target path must survive both low-contrast and bright
         # inputs. LeakyReLU is positively homogeneous, unlike SiLU whose
@@ -398,6 +400,8 @@ class DFM(nn.Module):
                         projection.weight[offset:offset + 2 * ch].mul_(0.02)
                         projection.bias[offset:offset + ch].fill_(1)
                         offset += 2 * ch
+                # A zero suffix (including its zero-initialized bias) preserves the additive seed.
+                projection.weight[offset:].zero_()
 
     def forward(self, x: Tensor, id_feat: Tensor, return_resize_in: bool = False) -> Tensor | tuple[Tensor, Tensor]:
         condition = self.identity_projection(id_feat)
@@ -408,7 +412,8 @@ class DFM(nn.Module):
             feature = block(feature)
         offset = self.bottleneck.width
         seed = condition if offset == self.condition_width else condition[:, :offset]
-        feature = self.bottleneck(feature, seed)
+        gamma_delta = condition[:, self.attribute_gamma_offset:] if self.attribute_gamma_offset is not None else None
+        feature = self.bottleneck(feature, seed, gamma_delta)
         for block, ch in zip(self.decoder, self.film_channels):
             if ch:
                 feature = block(feature, condition[:, offset:offset + 2 * ch])

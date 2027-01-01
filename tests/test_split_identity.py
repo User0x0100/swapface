@@ -15,6 +15,7 @@ from unittest.mock import patch
 import numpy as np
 import onnx
 import onnxruntime as ort
+import pytest
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -64,6 +65,9 @@ def _run_pair(generator_type: str, root: Path, architecture: str = "classic") ->
             for module in model.core.modules():
                 if hasattr(module, "inject_gain"):
                     module.inject_gain.fill_(0.25)
+    if generator_type == "dfm" and architecture == "residual":
+        with torch.no_grad():
+            model.core.identity_projection.to_seed.weight[model.core.attribute_gamma_offset:].normal_(std=0.1)
     encoder = FakeEncoder().eval()
     server, client = build_split_models(model, encoder)
     assert server.projection.generator_type == client.generator_type == generator_type
@@ -79,7 +83,10 @@ def _run_pair(generator_type: str, root: Path, architecture: str = "classic") ->
             expected = torch.cat([linear(w) for linear in server.projection.mapping.linears], dim=1)
             torch.testing.assert_close(server.projection(identity_probe), expected)
     elif generator_type == "dfm":
-        assert server.projection.condition_width == 4 * 4 * 4 + (2 * 4 if architecture == "residual" else 0)
+        assert server.projection.condition_width == 4 * 4 * 4 + (2 * 4 + 16 if architecture == "residual" else 0)
+        if architecture == "residual":
+            with pytest.raises(ValueError, match="identity condition"):
+                client(torch.zeros(1, 3, 16, 16), torch.zeros(1, model.core.attribute_gamma_offset))
         assert set(name for name, module in client.named_modules() if isinstance(module, nn.Linear)) == {
             "core.bottleneck.to_attributes.0", "core.bottleneck.from_attributes"
         }

@@ -60,7 +60,7 @@ def test_residual_dfm_image_and_condition_geometry():
         hook.remove()
     assert shapes == [(64, 64, 64), (128, 32, 32), (256, 16, 16), (256, 8, 8),
                       (256, 16, 16), (128, 32, 32), (64, 64, 64), (32, 128, 128)]
-    assert model.condition_width == 4096 + 512 + 256
+    assert model.condition_width == 4096 + 512 + 256 + 1024
     assert output.shape == target.shape and torch.isfinite(output).all()
 
 
@@ -76,6 +76,30 @@ def test_residual_dfm_uses_mirrored_intermediate_scales(seed_res, img_res, expec
     assert [seed_res << i for i, stage in enumerate(model.decoder, 1)
             if stage.residual is not None] == expected
     assert [seed_res << i for i, width in enumerate(model.film_channels, 1) if width] == expected
+
+
+@pytest.mark.parametrize("img_res", [8, 16])
+def test_residual_bottleneck_gamma_initialization_and_gradients(img_res):
+    model = Generator(**(tiny_config() | {"img_resolution": img_res, "bottleneck_dim": 13}), architecture="residual")
+    core = model.core
+    start = core.attribute_gamma_offset
+    projection = core.identity_projection.to_seed
+    assert start == core.bottleneck.width + 2 * sum(core.film_channels)
+    assert core.condition_width == start + 13
+    assert not projection.weight[start:].count_nonzero()
+    assert not projection.bias[start:].count_nonzero()
+
+    x = torch.randn(2, 3, img_res, img_res)
+    ids = F.normalize(torch.randn(2, 512), dim=1)
+    assert not core.identity_projection(ids)[:, start:].count_nonzero()
+    output = model(x, ids)
+    output.square().mean().backward()
+    for param in (projection.weight, projection.bias):
+        grad = param.grad[start:]
+        assert grad.isfinite().all() and grad.count_nonzero() > 0
+    with torch.no_grad():
+        projection.bias[start:].fill_(0.5)
+        assert not torch.allclose(model(x, ids), output)
 
 
 def test_decoder_film_conditions_only_the_residual_branch_before_activation():
@@ -198,6 +222,9 @@ def test_dfm_training_and_fullgraph(architecture):
 @pytest.mark.parametrize("architecture", ["classic", "residual"])
 def test_dfm_checkpoint_and_full_onnx(tmp_path, architecture):
     model = Generator(**tiny_config(), architecture=architecture).eval()
+    if architecture == "residual":
+        with torch.no_grad():
+            model.core.identity_projection.to_seed.weight[model.core.attribute_gamma_offset:].normal_(std=0.1)
     path = tmp_path / "dfm.pth"
     torch.save({"version": CHECKPOINT_VERSION, "step": 5, "face_alignment": "ffhq",
                 "net_g": {"network_cfg": model.network_cfg, "state_dict": model.state_dict()},

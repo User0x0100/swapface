@@ -340,6 +340,8 @@ class SplitGenerator(nn.Module):
         self.condition_width = self.core.condition_width
 
     def forward(self, target: Tensor, conditioning: Tensor) -> Tensor:
+        if conditioning.ndim != 2 or conditioning.shape[1] != self.condition_width:
+            raise ValueError(f"Expected identity condition [B, {self.condition_width}]")
         return self.core(target, conditioning)
 
 
