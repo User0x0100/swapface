@@ -16,8 +16,8 @@ from torch import nn
 
 from models.discriminator import UNetDiscriminatorSN
 from models.fir import FIRBlur
-from models.networks import IDInject
-from models.stylegan2 import EqualConv2d
+from models.generator.inswapper import IDInject
+from models.generator.stylegan2 import EqualConv2d
 from swapface.dataloader_common import TrainingBatch
 from swapface.preview import SAMPLE_LABEL_WIDTH, render_sample_row_rgb
 from swapface.r1_matmul import make_r1_matmul_discriminator

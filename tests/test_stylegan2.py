@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from models.stylegan2 import FIRBlur, Generator
+from models.generator.stylegan2 import FIRBlur, StyleGAN2Generator as Generator
 
 
 def make_model(img_resolution: int = 32) -> Generator:
@@ -47,7 +47,7 @@ def test_channels_and_synthesis_shapes_match_styleswap_concat(base_ch: int, max_
 
 
 def test_styled_conv_concatenates_target_features_after_modulated_conv() -> None:
-    from models.stylegan2 import StyledConv
+    from models.generator.stylegan2 import StyledConv
 
     torch.manual_seed(1)
     layer = StyledConv(16, 8, 32)
@@ -198,7 +198,7 @@ def test_selective_target_injection_has_correct_channels_and_gradients(mode: str
 
 
 def test_add_injection_and_disabled_layer_operations() -> None:
-    from models.stylegan2 import StyledConv
+    from models.generator.stylegan2 import StyledConv
 
     torch.manual_seed(11)
     x = torch.randn(2, 16, 4, 4)

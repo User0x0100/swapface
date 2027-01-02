@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from models.discriminator import FIRMinibatchStdDiscriminator
-from models.discriminator.upfirdn2d.upfirdn2d import _upfirdn2d_native, upfirdn2d
+from models.upfirdn2d.upfirdn2d import _upfirdn2d_native, upfirdn2d
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -116,7 +116,7 @@ def test_fused_fir_modules_support_model_dtype_cast(dtype):
 
 
 def test_fused_empty_tensors_meta_checks_and_filter_grad_guard():
-    from models.discriminator.upfirdn2d import initialize_upfirdn2d
+    from models.upfirdn2d import initialize_upfirdn2d
 
     initialize_upfirdn2d()
     f = torch.tensor([[1.0, 2.0], [2.0, 1.0]], device="cuda") / 6.0
@@ -136,7 +136,7 @@ def test_fused_empty_tensors_meta_checks_and_filter_grad_guard():
     with pytest.raises(RuntimeError, match="spatial dimensions"):
         torch.ops.upfirdn2d.upfirdn2d(torch.empty((1, 3, 0, 8), device="cuda"), f, 1, 1, 1, 1, 1, 1, 2, 2, False, 1.0)
 
-    from models.discriminator.upfirdn2d.upfirdn2d import setup_filter
+    from models.upfirdn2d.upfirdn2d import setup_filter
     with pytest.raises(ValueError, match="non-negative"):
         setup_filter([1, 3, 3, 1], gain=-1, separable=True)
 

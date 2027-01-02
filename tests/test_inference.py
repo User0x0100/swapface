@@ -14,7 +14,7 @@ from torchvision.io import write_png
 
 from misc.face_alignment import FFHQ_TO_ARCFACE_112_AFFINE_512, make_alignment_grid_theta, restore_faces_to_original, transform_sampling_grid
 from misc.models.id_encoder import IDEncoderProvider, get_alignment_template
-from models.networks import Generator
+from models.generator import Generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import get_ffhq_alignment_template, load_generator
 

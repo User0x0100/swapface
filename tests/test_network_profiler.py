@@ -14,7 +14,7 @@ def _parse_metric(stdout: str, label: str) -> float:
     return float(match.group(1))
 
 
-@pytest.mark.parametrize("module_name", ["models.networks", "tools.profile_model"])
+@pytest.mark.parametrize("module_name", ["models.generator", "models.generator.network", "tools.profile_model"])
 @pytest.mark.parametrize("generator_config", [
     '''type = "inswapper"
 img_resolution = 32

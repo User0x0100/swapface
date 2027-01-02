@@ -210,7 +210,7 @@ def test_branch_can_change_loss_teacher_without_changing_generator_encoder() -> 
 def test_full_trainer_branch_with_changed_loss_teacher(tmp_path, monkeypatch) -> None:
     """Exercise the complete Trainer checkpoint path, not only its validation helper."""
     from models.discriminator import build_discriminator
-    from models.networks import Generator
+    from models.generator import Generator
     from swapface.config import resolve_train_config
     from swapface.contracts import CHECKPOINT_VERSION
     from swapface.train import TRAINING_SEMANTICS_VERSION, _load_branch_checkpoint

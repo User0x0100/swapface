@@ -17,8 +17,8 @@ if not __package__:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from models.discriminator import build_discriminator
-from models.discriminator.upfirdn2d import initialize_upfirdn2d
-from models.networks import Generator
+from models.generator import Generator
+from models.upfirdn2d import initialize_upfirdn2d
 from swapface.config import resolve_discriminator_config, resolve_generator_config
 
 

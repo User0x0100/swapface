@@ -7,7 +7,8 @@ import pytest
 import torch
 from torch import nn
 
-from models.networks import FiLM, Generator, IDInject, InSwapper, residual_rms_norm
+from models.generator import Generator, InSwapper
+from models.generator.inswapper import FiLM, IDInject, residual_rms_norm
 from swapface.config import _normalize_generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import load_generator

@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from misc.models.id_encoder import IDEncoderProvider
-from models.networks import Generator, StyleGAN2Swap
+from models.generator import Generator, StyleGAN2Swap
 from swapface.config import _normalize_generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import load_generator

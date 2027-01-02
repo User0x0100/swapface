@@ -51,9 +51,9 @@ from misc.models.face_mask import FaceMasker
 from misc.models.id_encoder import IDEncoder, IDEncoderProvider
 from misc.models.l2cs import L2CSNet
 from models.discriminator import FIRMinibatchStdDiscriminator, UNetDiscriminatorSN, build_discriminator
-from models.discriminator.upfirdn2d import initialize_upfirdn2d
+from models.generator import Generator
 from models.hq_refiner import HQRefiner
-from models.networks import Generator
+from models.upfirdn2d import initialize_upfirdn2d
 
 from .checkpoint import (
     TRAINING_SEMANTICS_VERSION,

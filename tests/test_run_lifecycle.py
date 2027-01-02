@@ -138,7 +138,7 @@ def test_no_implicit_channel_field_and_generator_identity_dimension_stays_config
     normalized = resolve_train_config(cfg)
     assert normalized["generator"]["id_dim"] == 256
     assert normalized == resolve_train_config(normalized)
-    from models.networks import Generator
+    from models.generator import Generator
 
     with pytest.raises(TypeError, match="img_channels"):
         Generator(img_channels=4)

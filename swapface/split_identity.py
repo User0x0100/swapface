@@ -13,8 +13,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from models.networks import DFM, Generator, IDInject, InSwapper, StyleGAN2Swap, apply_film, residual_rms_norm
-from models.stylegan2 import (
+from models.generator import DFM, Generator, InSwapper, StyleGAN2Swap
+from models.generator.common import apply_film
+from models.generator.inswapper import IDInject, residual_rms_norm
+from models.generator.stylegan2 import (
     ModulatedConv2d,
     StyledConv,
     SynthesisStage,

@@ -4,8 +4,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from models.networks import Generator as FullGenerator
-from models.stylegan2 import Generator, mask_guided_target_features, stylegan2_mask_layer_index
+from models.generator import Generator as FullGenerator
+from models.generator.stylegan2 import StyleGAN2Generator as Generator, mask_guided_target_features, stylegan2_mask_layer_index
 from swapface.config import _normalize_generator, resolve_train_config
 from swapface.split_identity import build_split_models
 from swapface.train import Trainer
@@ -77,7 +77,7 @@ def test_mask_skip_accumulates_signed_fp32_logits_without_sigmoid() -> None:
     assert not torch.allclose(actual_logits, actual_logits.sigmoid())
 
 def test_mask_sigmoid_is_only_used_for_guidance_or_requested_output(monkeypatch) -> None:
-    import models.stylegan2 as stylegan2_module
+    import models.generator.stylegan2 as stylegan2_module
 
     model = _stylegan2(mask_noise_blank_level=9).eval()
     target = torch.randn(1, 3, 16, 16)
@@ -254,7 +254,7 @@ def test_mask_bce_stays_stable_with_saturated_fp16_logits() -> None:
 def test_early_mask_head_preserves_fp32_logits_and_fp16_gradients() -> None:
     from torch.amp import autocast
 
-    from models.stylegan2 import ToMask
+    from models.generator.stylegan2 import ToMask
 
     early = ToMask(4, 8, upsample=False, blur_kernel=(1, 3, 3, 1)).cuda()
     later = ToMask(4, 8, upsample=True, blur_kernel=(1, 3, 3, 1)).cuda()

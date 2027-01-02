@@ -8,8 +8,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from models.generator import Generator
 from models.hq_refiner import HQRefiner
-from models.networks import Generator
 from swapface.config import resolve_train_config
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.experiment import config_sha256

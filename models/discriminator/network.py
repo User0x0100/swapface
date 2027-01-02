@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .upfirdn2d import DownFIRDn2d
+from ..upfirdn2d import DownFIRDn2d
 
 INSTANCE_NORM_RESIDUAL_MIN_RESOLUTION = 4
 

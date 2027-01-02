@@ -9,8 +9,8 @@ from torch import Tensor, nn
 
 from misc.face_alignment import FFHQ_TO_ARCFACE_112_AFFINE_512
 from misc.models.id_encoder import IDEncoderProvider, get_alignment_template
+from models.generator import Generator
 from models.hq_refiner import HQRefiner
-from models.networks import Generator
 
 from .contracts import load_checkpoint_envelope
 

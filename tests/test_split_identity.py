@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from misc.models.id_encoder import IDEncoderProvider
-from models.networks import Generator
+from models.generator import Generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.export import OnnxExportOptions, build_parser, export_to_onnx
 from swapface.split_export import _pair_identity, _stable_digest, export_split

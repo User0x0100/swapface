@@ -5,6 +5,8 @@ The source identity embedding controls the synthesis convolutions via StyleGAN2
 weight modulation/demodulation. This module is the synthesis backbone for the single-stage StyleGAN2 generator.
 """
 
+from __future__ import annotations
+
 import math
 from collections.abc import Sequence
 
@@ -12,7 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .fir import FIRBlur, UpFIRDn2d
+from ..fir import FIRBlur, UpFIRDn2d
 
 
 def _scaled_leaky_relu(x: Tensor) -> Tensor:
@@ -214,7 +216,11 @@ def stylegan2_mask_layer_index(resolution: int) -> int:
 
 
 def mask_guided_target_features(
-    target_feat: Tensor, mask: Tensor, *, epsilon: float, interpolation: str,
+    target_feat: Tensor,
+    mask: Tensor,
+    *,
+    epsilon: float,
+    interpolation: str,
 ) -> Tensor:
     """Replace masked Target features by their spatially weighted channel mean.
 
@@ -251,8 +257,12 @@ class EqualConv2d(nn.Module):
 
 class AttributeEncoder(nn.Module):
     def __init__(
-        self, channels: dict[int, int], img_resolution: int, min_resolution: int,
-        img_channels: int, blur_kernel: Sequence[int],
+        self,
+        channels: dict[int, int],
+        img_resolution: int,
+        min_resolution: int,
+        img_channels: int,
+        blur_kernel: Sequence[int],
     ) -> None:
         super().__init__()
         self.from_rgb = EqualConv2d(img_channels, channels[img_resolution], 1, downsample=False, blur_kernel=blur_kernel)
@@ -289,18 +299,32 @@ class SynthesisStage(nn.Module):
     ) -> None:
         super().__init__()
         self.conv0 = StyledConv(
-            in_ch, out_ch, w_dim, inject_mode=inject_mode, inject_target=inject_target,
-            upsample=True, blur_kernel=blur_kernel,
+            in_ch,
+            out_ch,
+            w_dim,
+            inject_mode=inject_mode,
+            inject_target=inject_target,
+            upsample=True,
+            blur_kernel=blur_kernel,
         )
         self.conv1 = StyledConv(
-            self.conv0.output_channels, out_ch, w_dim, inject_mode=inject_mode,
-            inject_target=inject_target, blur_kernel=blur_kernel,
+            self.conv0.output_channels,
+            out_ch,
+            w_dim,
+            inject_mode=inject_mode,
+            inject_target=inject_target,
+            blur_kernel=blur_kernel,
         )
         self.to_rgb = ToOutput(self.conv1.output_channels, img_channels, w_dim, upsample=True, blur_kernel=blur_kernel)
         self.to_mask = ToMask(self.conv1.output_channels, w_dim, upsample=True, blur_kernel=blur_kernel) if mask_enabled else None
 
     def forward(
-        self, x: Tensor, w: Tensor, target_feat: Tensor | None, rgb: Tensor, mask_logits: Tensor | None = None,
+        self,
+        x: Tensor,
+        w: Tensor,
+        target_feat: Tensor | None,
+        rgb: Tensor,
+        mask_logits: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None]:
         x = self.conv0(x, w, target_feat)
         x = self.conv1(x, w, target_feat)
@@ -311,7 +335,7 @@ class SynthesisStage(nn.Module):
         return x, rgb, mask_logits
 
 
-class Generator(nn.Module):
+class StyleGAN2Generator(nn.Module):
     """StyleSwap Generator with a project-style interface.
 
     Input: target image [B,C,R,R] and identity embedding [B,id_dim].
@@ -344,11 +368,19 @@ class Generator(nn.Module):
             raise ValueError("img_resolution must be a power of two in [4,1024]")
         if img_channels <= 0 or id_dim <= 0 or w_dim <= 0 or mapping_layers < 1:
             raise ValueError("img_channels, id_dim, w_dim, mapping_layers must be positive")
-        if (type(start_resolution) is not int or start_resolution < 4 or
-                start_resolution > img_resolution or start_resolution & (start_resolution - 1)):
+        if (
+            type(start_resolution) is not int
+            or start_resolution < 4
+            or start_resolution > img_resolution
+            or start_resolution & (start_resolution - 1)
+        ):
             raise ValueError("start_resolution must be a power of two in [4, img_resolution]")
-        if (not isinstance(channels, (tuple, list)) or len(channels) != 2 or
-                any(type(ch) is not int or ch <= 0 for ch in channels) or channels[1] < channels[0]):
+        if (
+            not isinstance(channels, (tuple, list))
+            or len(channels) != 2
+            or any(type(ch) is not int or ch <= 0 for ch in channels)
+            or channels[1] < channels[0]
+        ):
             raise ValueError("channels must be (base_ch, max_ch) positive integers with max_ch >= base_ch")
         base_ch, max_ch = channels
         if tuple(blur_kernel) != (1, 3, 3, 1):
@@ -400,59 +432,79 @@ class Generator(nn.Module):
         self.id_dim = id_dim
         self.start_resolution = start_resolution
         self.synthesis_resolutions = tuple(
-            2**exponent
-            for exponent in range(start_resolution.bit_length() - 1, img_resolution.bit_length())
+            2**exponent for exponent in range(start_resolution.bit_length() - 1, img_resolution.bit_length())
         )
         # base_ch belongs to the output-resolution stage. Each halving of
         # resolution doubles the width, capped by max_ch.
         self.channels = {
-            resolution: min(max_ch, base_ch * (img_resolution // resolution))
-            for resolution in self.synthesis_resolutions
+            resolution: min(max_ch, base_ch * (img_resolution // resolution)) for resolution in self.synthesis_resolutions
         }
         # Encoding stops at the lowest resolution that actually consumes a
         # Target feature. With no injection, Target is not encoded at all.
         injected_resolutions = [self.synthesis_resolutions[index] for index in self.target_inject_layers]
         self.encoder = (
             AttributeEncoder(
-                self.channels, img_resolution, min(injected_resolutions), img_channels, blur_kernel,
+                self.channels,
+                img_resolution,
+                min(injected_resolutions),
+                img_channels,
+                blur_kernel,
             )
-            if injected_resolutions else None
+            if injected_resolutions
+            else None
         )
         self.id_mapping = EqualLinear(id_dim, w_dim, activate=True)
         self.style = nn.Sequential(
             PixelNorm(),
             *[EqualLinear(w_dim, w_dim, lr_mul=0.01, activate=True) for _ in range(mapping_layers)],
         )
-        self.constant = nn.Parameter(torch.randn(
-            1, self.channels[start_resolution], start_resolution, start_resolution,
-        ))
+        self.constant = nn.Parameter(
+            torch.randn(1, self.channels[start_resolution], start_resolution, start_resolution)
+        )
         enabled = set(self.target_inject_layers)
         self.conv_first = StyledConv(
-            self.channels[start_resolution], self.channels[start_resolution], w_dim,
-            inject_mode=target_inject_mode, inject_target=0 in enabled, blur_kernel=blur_kernel,
+            self.channels[start_resolution],
+            self.channels[start_resolution],
+            w_dim,
+            inject_mode=target_inject_mode,
+            inject_target=0 in enabled,
+            blur_kernel=blur_kernel,
         )
         self.to_rgb_first = ToOutput(
-            self.conv_first.output_channels, img_channels, w_dim,
-            upsample=False, blur_kernel=blur_kernel,
+            self.conv_first.output_channels,
+            img_channels,
+            w_dim,
+            upsample=False,
+            blur_kernel=blur_kernel,
         )
         self.to_mask_first = (
             ToMask(self.conv_first.output_channels, w_dim, upsample=False, blur_kernel=blur_kernel)
-            if mask_enabled else None
+            if mask_enabled
+            else None
         )
 
         self.stages = nn.ModuleList()
         previous_channels = self.conv_first.output_channels
         for layer_index, resolution in enumerate(self.synthesis_resolutions[1:], start=1):
             stage = SynthesisStage(
-                previous_channels, self.channels[resolution], w_dim, img_channels,
-                inject_mode=target_inject_mode, inject_target=layer_index in enabled,
-                blur_kernel=blur_kernel, mask_enabled=mask_enabled,
+                previous_channels,
+                self.channels[resolution],
+                w_dim,
+                img_channels,
+                inject_mode=target_inject_mode,
+                inject_target=layer_index in enabled,
+                blur_kernel=blur_kernel,
+                mask_enabled=mask_enabled,
             )
             self.stages.append(stage)
             previous_channels = stage.conv1.output_channels
 
     def forward(
-        self, target: Tensor, id_feat: Tensor, return_mask: bool = False, return_mask_logits: bool = False,
+        self,
+        target: Tensor,
+        id_feat: Tensor,
+        return_mask: bool = False,
+        return_mask_logits: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
         if return_mask and return_mask_logits:
             raise ValueError("return_mask and return_mask_logits are mutually exclusive")
@@ -475,11 +527,14 @@ class Generator(nn.Module):
             target_feat = features.get(res)
             # Layer indices are absolute: 8x8=1, 16x16=3, ..., 256x256=11.
             if (
-                mask_logits is not None and layer_index in self.target_inject_layers
-                and target_feat is not None and stylegan2_mask_layer_index(res) > self.mask_noise_blank_level
+                mask_logits is not None
+                and layer_index in self.target_inject_layers
+                and target_feat is not None
+                and stylegan2_mask_layer_index(res) > self.mask_noise_blank_level
             ):
                 target_feat = mask_guided_target_features(
-                    target_feat, mask_probability(mask_logits),
+                    target_feat,
+                    mask_probability(mask_logits),
                     epsilon=self.mask_guidance_epsilon,
                     interpolation=self.mask_guidance_interpolation,
                 )
@@ -494,4 +549,103 @@ class Generator(nn.Module):
         return rgb
 
 
-__all__ = ["Generator"]
+class StyleGAN2Swap(nn.Module):
+    """Single-stage StyleSwap synthesis with optional mask head."""
+
+    DEFAULT_IMG_RESOLUTION = 512
+
+    def __init__(
+        self,
+        img_resolution: int = 128,
+        img_channels: int = 3,
+        id_dim: int = 512,
+        w_dim: int = 512,
+        mapping_layers: int = 8,
+        start_resolution: int = 4,
+        channels: tuple[int, int] | list[int] = (128, 512),
+        target_inject_mode: str = "concat",
+        target_inject_layers: tuple[int, ...] | list[int] | None = None,
+        mask_enabled: bool = False,
+        mask_noise_blank_level: int = 9,
+        mask_guidance_epsilon: float = 1e-4,
+        mask_guidance_interpolation: str = "bilinear",
+    ) -> None:
+        super().__init__()
+        self.img_resolution = img_resolution
+        self.generator = StyleGAN2Generator(
+            img_resolution=img_resolution,
+            img_channels=img_channels,
+            id_dim=id_dim,
+            w_dim=w_dim,
+            mapping_layers=mapping_layers,
+            start_resolution=start_resolution,
+            channels=channels,
+            target_inject_mode=target_inject_mode,
+            target_inject_layers=target_inject_layers,
+            mask_enabled=mask_enabled,
+            mask_noise_blank_level=mask_noise_blank_level,
+            mask_guidance_epsilon=mask_guidance_epsilon,
+            mask_guidance_interpolation=mask_guidance_interpolation,
+        )
+        self.network_cfg = {
+            "type": "stylegan2",
+            "img_resolution": img_resolution,
+            "id_dim": id_dim,
+            "w_dim": w_dim,
+            "mapping_layers": mapping_layers,
+            "start_resolution": start_resolution,
+            "channels": list(channels),
+            "target_inject_mode": target_inject_mode,
+            "target_inject_layers": list(self.generator.target_inject_layers),
+            "mask_enabled": mask_enabled,
+            "mask_noise_blank_level": mask_noise_blank_level,
+            "mask_guidance_epsilon": mask_guidance_epsilon,
+            "mask_guidance_interpolation": mask_guidance_interpolation,
+        }
+
+    def forward(
+        self,
+        x: Tensor,
+        id_feat: Tensor,
+        return_resize_in: bool = False,
+        return_mask: bool = False,
+        return_mask_logits: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+        resize_in = x if x.shape[-2:] == (self.img_resolution, self.img_resolution) else F.interpolate(
+            x, size=self.img_resolution, mode="bilinear", align_corners=False
+        )
+        # Preserve StyleGAN2's unbounded RGB output; the loss functions
+        # supervise its range without saturating the output gradient.
+        result = self.generator(
+            resize_in,
+            id_feat,
+            return_mask=return_mask,
+            return_mask_logits=return_mask_logits,
+        )
+        if return_mask or return_mask_logits:
+            output, mask_or_logits = result
+            return (output, resize_in, mask_or_logits) if return_resize_in else (output, mask_or_logits)
+        if return_resize_in:
+            return result, resize_in
+        return result
+
+
+__all__ = [
+    "AttributeEncoder",
+    "EqualConv2d",
+    "EqualLinear",
+    "FIRBlur",
+    "ModulatedConv2d",
+    "PixelNorm",
+    "StyleGAN2Generator",
+    "StyleGAN2Swap",
+    "StyledConv",
+    "SynthesisStage",
+    "ToMask",
+    "ToOutput",
+    "mask_guided_target_features",
+    "mask_probability",
+    "modulated_conv2d_forward",
+    "styled_conv_postprocess",
+    "stylegan2_mask_layer_index",
+]

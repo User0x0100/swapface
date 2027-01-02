@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from models.discriminator import build_discriminator
-from models.networks import Generator
+from models.generator import Generator
 from swapface.config import resolve_train_config
 from swapface.experiment import resolve_branch_target
 from swapface.train import Trainer, _branch_generator_state, _load_branch_checkpoint

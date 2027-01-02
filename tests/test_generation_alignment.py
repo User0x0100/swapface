@@ -153,7 +153,7 @@ def main():
     from unittest.mock import patch
 
     from misc.models.id_encoder import IDEncoderProvider
-    from models.networks import Generator
+    from models.generator import Generator
 
     from swapface import export
     from swapface.contracts import CHECKPOINT_VERSION

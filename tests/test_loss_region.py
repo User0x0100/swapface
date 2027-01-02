@@ -519,14 +519,14 @@ def test_discriminator_neutral_background_and_r1_effective_support():
 
 @pytest.mark.parametrize("kind", ["inswapper", "dfm", "stylegan2"])
 def test_masked_rgb_updates_actual_generator_backend(kind):
-    from models.networks import Generator
+    from models.generator import Generator
 
     torch.manual_seed(42)
-    cfg = dict(type=kind, img_resolution=16, base_ch=4, max_ch=8)
+    cfg = dict(type=kind, img_resolution=16)
     if kind == "inswapper":
-        cfg.update(latent_resolution=4, num_latent=1)
+        cfg.update(latent_resolution=4, num_latent=1, base_ch=4, max_ch=8)
     elif kind == "dfm":
-        cfg.update(bottleneck_resolution=4, bottleneck_channels=4, bottleneck_dim=16)
+        cfg.update(bottleneck_resolution=4, bottleneck_channels=4, bottleneck_dim=16, base_ch=4, max_ch=8)
     else:
         cfg.update(start_resolution=4, channels=[8, 16], w_dim=16, mapping_layers=1)
     model = Generator(**cfg)

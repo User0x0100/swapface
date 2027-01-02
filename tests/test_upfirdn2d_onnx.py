@@ -5,8 +5,8 @@ import pytest
 import torch
 from torch import nn
 
-from models.discriminator.upfirdn2d import DownFIRDn2d, UpFIRDn2d, upfirdn2d
-from models.discriminator.upfirdn2d.upfirdn2d import setup_filter
+from models.upfirdn2d import DownFIRDn2d, UpFIRDn2d, upfirdn2d
+from models.upfirdn2d.upfirdn2d import setup_filter
 
 
 class _Filter(nn.Module):
@@ -72,7 +72,7 @@ def test_stylegan2_cuda_generator_exports_without_custom_fir(tmp_path) -> None:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("requires NVIDIA CUDA for fused-kernel export regression")
 
-    from models.stylegan2 import Generator
+    from models.generator.stylegan2 import StyleGAN2Generator as Generator
 
     torch.manual_seed(2026)
     generator = Generator(img_resolution=32, mapping_layers=1, channels=(128, 512)).cuda().eval()
@@ -120,7 +120,7 @@ def test_normal_cuda_dispatch_keeps_fused_kernel(monkeypatch) -> None:
 
     import importlib
 
-    module = importlib.import_module("models.discriminator.upfirdn2d.upfirdn2d")
+    module = importlib.import_module("models.upfirdn2d.upfirdn2d")
 
     # Normal execution must not silently switch to the export-only native path.
     def _reject_native(*_args, **_kwargs):

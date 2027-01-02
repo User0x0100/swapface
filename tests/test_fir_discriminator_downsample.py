@@ -8,8 +8,8 @@ import torch.nn.functional as F
 
 from models.discriminator import FIRMinibatchStdDiscriminator
 from models.discriminator.network import FIRDownBlock
-from models.discriminator.upfirdn2d import DownFIRDn2d
-from models.discriminator.upfirdn2d.upfirdn2d import setup_filter
+from models.upfirdn2d import DownFIRDn2d
+from models.upfirdn2d.upfirdn2d import setup_filter
 
 
 def _reference_blur(x: torch.Tensor, padding: int) -> torch.Tensor:

@@ -6,8 +6,8 @@ from collections.abc import Sequence
 
 from torch import Tensor, nn
 
-from .discriminator.upfirdn2d import DownFIRDn2d, UpFIRDn2d, upfirdn2d
-from .discriminator.upfirdn2d.upfirdn2d import setup_filter
+from .upfirdn2d import DownFIRDn2d, UpFIRDn2d, upfirdn2d
+from .upfirdn2d.upfirdn2d import setup_filter
 
 
 class FIRBlur(nn.Module):

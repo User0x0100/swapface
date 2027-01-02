@@ -8,7 +8,8 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from models.networks import DFM, DFMResidual, Generator
+from models.generator import DFM, Generator
+from models.generator.dfm import DFMResidual
 from swapface.config import resolve_train_config, resolve_generator_config
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.export import export_swapface

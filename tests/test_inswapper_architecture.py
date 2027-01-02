@@ -12,7 +12,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from models.networks import FiLM, Generator, IDInject, InSwapper, WSpaceMap
+from models.generator import Generator, InSwapper
+from models.generator.common import WSpaceMap
+from models.generator.inswapper import FiLM, IDInject
 from swapface.config import _normalize_generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.inference import load_generator
