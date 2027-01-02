@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import copy
 import logging
-import pprint
 import signal
 import sys
 import time
@@ -94,7 +93,7 @@ from .checkpoint import (
 from .checkpoint import (
     validate_recovery_payload as _validate_recovery_payload,
 )
-from .config import load_train_config
+from .config import format_train_config, load_train_config
 from .contracts import CHECKPOINT_VERSION, ImageDecoderBackend
 from .dataloader import TrainingBatch, TrainingDataLoader
 from .dataloader_common import is_identity_geometry
@@ -318,7 +317,7 @@ class Trainer:
         self.device = torch.device(train_cfg["device"])
         if self.device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("Trainer requires a CUDA/HIP GPU")
-        _LOG.info("训练配置:\n%s", pprint.pformat(dict(config), sort_dicts=False))
+        _LOG.info("训练配置:\n%s", format_train_config(config))
 
         compile_module = train_cfg["compile_module"]
         compile_mode = train_cfg["compile_mode"]

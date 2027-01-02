@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import tomllib
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -765,3 +766,208 @@ DEFAULT_DATA_CONFIG: dict[str, Any] = {
     "sampling": {"same_prob": DataSamplingConfig().same_prob},
 }
 DEFAULT_OCCLUSION_CONFIG: dict[str, Any] = OcclusionConfig().model_dump(mode="json")
+
+_CONFIG_SECTION_ORDER: tuple[str, ...] = (
+    "train",
+    "hq",
+    "generator",
+    "discriminator",
+    "identity",
+    "optimizer",
+    "scheduler",
+    "loss",
+    "data",
+)
+_INLINE_SECTION_NAMES = frozenset({"optimizer", "scheduler", "loss"})
+_DATASET_LIST_KEYS = frozenset({"src", "dst"})
+_DATASET_META_ORDER: tuple[str, ...] = ("alignment", "adjustment", "layout")
+_MAX_INLINE_WIDTH = 120
+_MAX_DATASET_PATH_WIDTH = 60
+
+
+def _ordered_keys(mapping: Mapping[str, Any], preferred: tuple[str, ...] = ()) -> list[str]:
+    ordered = [key for key in preferred if key in mapping]
+    seen = set(ordered)
+    ordered.extend(key for key in mapping if key not in seen)
+    return ordered
+
+
+def _format_inline_value(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        if value == "":
+            return '""'
+        if any(ch in value for ch in "\r\n\t") or value != value.strip():
+            return repr(value)
+        return value
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_format_inline_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        return "{" + ", ".join(f"{k}: {_format_inline_value(v)}" for k, v in value.items()) + "}"
+    return str(value)
+
+
+def _is_flat_inline_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping) and len(value) <= 2 and all(not isinstance(item, Mapping) for item in value.values())
+
+
+def _is_dataset_entry_list(key: str, value: Any) -> bool:
+    return key in _DATASET_LIST_KEYS and isinstance(value, list) and bool(value) and all(isinstance(item, Mapping) and "path" in item for item in value)
+
+
+def _format_inline_pairs(pairs: list[tuple[str, str]], *, prefix: str, continuation_indent: str) -> list[str]:
+    if not pairs:
+        return [prefix.rstrip()]
+    tokens = [f"{k}={v}" for k, v in pairs]
+    lines: list[str] = []
+    current = prefix + tokens[0]
+    last_index = len(tokens) - 1
+    for index, token in enumerate(tokens[1:], start=1):
+        candidate = f"{current}, {token}"
+        limit = _MAX_INLINE_WIDTH if index == last_index else _MAX_INLINE_WIDTH - 1
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            lines.append(f"{current},")
+            current = continuation_indent + token
+    lines.append(current)
+    return lines
+
+
+def _format_inline_mapping(section: str, key: str, mapping: Mapping[str, Any], key_width: int, indent: str) -> list[str]:
+    label = f"{indent}{str(key):<{key_width}} : "
+    if section == "scheduler" and mapping.get("type") == "none" and set(mapping) <= {"type", "t_max", "min_lr_ratio"}:
+        return [f"{label}none"]
+    if section == "scheduler" and "type" in mapping:
+        sched_type = _format_inline_value(mapping["type"])
+        rest = [(k, _format_inline_value(v)) for k, v in mapping.items() if k != "type"]
+        if not rest:
+            return [f"{label}{sched_type}"]
+        prefix = f"{label}{sched_type} | "
+        return _format_inline_pairs(rest, prefix=prefix, continuation_indent=" " * len(prefix))
+    if section == "loss" and "enable" in mapping and isinstance(mapping["enable"], bool):
+        if not mapping["enable"]:
+            return [f"{label}OFF"]
+        rest = [(k, _format_inline_value(v)) for k, v in mapping.items() if k != "enable"]
+        if not rest:
+            return [f"{label}ON"]
+        prefix = f"{label}ON  | "
+        return _format_inline_pairs(rest, prefix=prefix, continuation_indent=" " * len(prefix))
+    pairs = [(k, _format_inline_value(v)) for k, v in mapping.items()]
+    if not pairs:
+        return [f"{label}{{}}"]
+    return _format_inline_pairs(pairs, prefix=label, continuation_indent=" " * len(label))
+
+
+def _format_dataset_list(key: str, entries: list[Mapping[str, Any]], indent: str) -> list[str]:
+    lines = [f"{indent}{key} ({len(entries)}):"]
+    item_indent = indent + "  "
+    index_width = len(str(len(entries)))
+    paths = [_format_inline_value(entry["path"]) for entry in entries]
+    path_width = max((len(path) for path in paths if len(path) <= _MAX_DATASET_PATH_WIDTH), default=0)
+
+    all_meta_keys: list[str] = []
+    seen_meta: set[str] = set()
+    for preferred in _DATASET_META_ORDER:
+        if any(preferred in entry for entry in entries):
+            all_meta_keys.append(preferred)
+            seen_meta.add(preferred)
+    for entry in entries:
+        for meta_key in entry:
+            if meta_key != "path" and meta_key not in seen_meta:
+                all_meta_keys.append(meta_key)
+                seen_meta.add(meta_key)
+
+    meta_widths = {
+        meta_key: max(len(f"{meta_key}={_format_inline_value(entry[meta_key])}") for entry in entries if meta_key in entry)
+        for meta_key in all_meta_keys
+    }
+
+    for idx, (path_text, entry) in enumerate(zip(paths, entries, strict=True), start=1):
+        padded_path = f"{path_text:<{path_width}}" if len(path_text) <= path_width else path_text
+        meta_parts: list[str] = []
+        present_keys = [meta_key for meta_key in all_meta_keys if meta_key in entry]
+        for pos, meta_key in enumerate(present_keys):
+            token = f"{meta_key}={_format_inline_value(entry[meta_key])}"
+            if pos < len(present_keys) - 1:
+                token = f"{token:<{meta_widths[meta_key]}}"
+            meta_parts.append(token)
+        suffix = ("  " + "  ".join(meta_parts)) if meta_parts else ""
+        lines.append(f"{item_indent}{idx:>{index_width}}. {padded_path}{suffix}".rstrip())
+    return lines
+
+
+def _format_mapping_block(
+    mapping: Mapping[str, Any],
+    *,
+    indent: str,
+    section: str | None = None,
+    preferred_keys: tuple[str, ...] = (),
+) -> list[str]:
+    keys = _ordered_keys(mapping, preferred_keys)
+    inline_keys: list[str] = []
+    for key in keys:
+        value = mapping[key]
+        if _is_dataset_entry_list(key, value):
+            continue
+        if isinstance(value, Mapping):
+            if section in _INLINE_SECTION_NAMES or _is_flat_inline_mapping(value):
+                inline_keys.append(key)
+        elif isinstance(value, list) and value and all(isinstance(item, Mapping) for item in value):
+            continue
+        else:
+            inline_keys.append(key)
+    key_width = max((len(str(key)) for key in inline_keys), default=0)
+
+    lines: list[str] = []
+    for key in keys:
+        value = mapping[key]
+        if _is_dataset_entry_list(key, value):
+            lines.extend(_format_dataset_list(key, value, indent))
+        elif isinstance(value, Mapping):
+            if section in _INLINE_SECTION_NAMES:
+                lines.extend(_format_inline_mapping(section, key, value, key_width, indent))
+            elif _is_flat_inline_mapping(value):
+                lines.extend(_format_inline_mapping(section or "", key, value, key_width, indent))
+            else:
+                lines.append(f"{indent}{key}:")
+                lines.extend(_format_mapping_block(value, indent=indent + "  "))
+        elif isinstance(value, list) and value and all(isinstance(item, Mapping) for item in value):
+            lines.append(f"{indent}{key} ({len(value)}):")
+            index_width = len(str(len(value)))
+            for idx, item in enumerate(value, start=1):
+                pairs = [(str(k), _format_inline_value(v)) for k, v in item.items()]
+                prefix = f"{indent}  {idx:>{index_width}}. "
+                if pairs:
+                    lines.extend(_format_inline_pairs(pairs, prefix=prefix, continuation_indent=" " * len(prefix)))
+                else:
+                    lines.append(f"{prefix}{{}}")
+        else:
+            lines.append(f"{indent}{str(key):<{key_width}} : {_format_inline_value(value)}")
+    return lines
+
+
+_SECTION_KEY_ORDER: dict[str, tuple[str, ...]] = {
+    "generator": ("type",),
+    "discriminator": ("type",),
+    "data": ("alignment", "sampling", "loader", "augmentation", "occlusion", "src", "dst"),
+}
+
+
+def format_train_config(config: Mapping[str, Any]) -> str:
+    """将训练配置格式化为分组对齐、便于日志阅读的纯文本。"""
+    blocks: list[str] = []
+    for section in _ordered_keys(config, _CONFIG_SECTION_ORDER):
+        value = config[section]
+        if isinstance(value, Mapping):
+            preferred = _SECTION_KEY_ORDER.get(section, ())
+            body = _format_mapping_block(value, indent="  ", section=section, preferred_keys=preferred)
+            blocks.append("\n".join([f"[{section}]", *body]))
+        else:
+            blocks.append(f"[{section}] {_format_inline_value(value)}")
+    return "\n\n".join(blocks)
