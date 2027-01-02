@@ -71,6 +71,7 @@ def test_generator_resolution_discriminator_match_and_wfm() -> None:
     raw = _config()
     raw["generator"]["img_resolution"] = 128
     raw["generator"]["skip_layers"] = [0, 1]
+    raw["discriminator"]["img_resolution"] = 512
     with pytest.raises(ValueError, match=r"discriminator\.img_resolution"):
         resolve_train_config(raw)
     raw["discriminator"]["img_resolution"] = 128
@@ -80,6 +81,32 @@ def test_generator_resolution_discriminator_match_and_wfm() -> None:
     normalized = resolve_train_config(raw)
     assert normalized["loss"]["r1"]["enable"] is False
     assert normalized["discriminator"]["type"] == "UNET"
+
+
+@pytest.mark.parametrize("generator_type, resolution", [("inswapper", 128), ("dfm", 512), ("stylegan2", 512)])
+@pytest.mark.parametrize("discriminator", ["template", "omitted", "unet"])
+def test_discriminator_inherits_training_output_resolution(generator_type, resolution, discriminator):
+    raw = _config()
+    raw["generator"] = {"type": generator_type}
+    if discriminator == "unet":
+        raw["discriminator"] = {"type": "UNET", "base_ch": 8}
+    elif discriminator == "omitted":
+        raw.pop("discriminator")
+    normalized = resolve_train_config(raw)
+    assert normalized["generator"]["img_resolution"] == resolution
+    assert normalized["discriminator"]["img_resolution"] == resolution
+    assert resolve_train_config(normalized) == normalized
+    raw["discriminator"] = {"img_resolution": 256}
+    with pytest.raises(ValueError, match=r"discriminator\.img_resolution"):
+        resolve_train_config(raw)
+
+
+def test_hq_discriminator_inherits_output_resolution():
+    raw = _config()
+    raw["hq"] = {"inswapper_checkpoint": "base.pth", "input_resolution": 128, "img_resolution": 512}
+    normalized = resolve_train_config(raw)
+    assert normalized["discriminator"]["img_resolution"] == 512
+    assert resolve_train_config(normalized) == normalized
 
 
 def test_checkpoint_training_semantics() -> None:
@@ -116,7 +143,7 @@ def test_branch_accepts_different_metadata_and_defers_compatibility_to_weights(t
         "generator": "inherit", "discriminator": "auto",
     }
     modified = copy.deepcopy(config)
-    modified["generator"]["skip_layers"] = []
+    modified["generator"]["skip_layers"] = [0]
     modified["discriminator"]["base_ch"] = 32
     loaded, parent = _load_branch_checkpoint(path, reset_discriminator=True)
     assert parent["discriminator"] == "reset"

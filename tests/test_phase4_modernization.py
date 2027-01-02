@@ -26,8 +26,8 @@ from tools import download_datasets as downloader
 from tools import postprocess_dataset as postprocess
 
 
-def test_versions_preserved_at_pre_modification_values() -> None:
-    assert CHECKPOINT_VERSION == 9
+def test_checkpoint_semantics_version() -> None:
+    assert CHECKPOINT_VERSION == 10
     assert TRAINING_SEMANTICS_VERSION == 25
 
 

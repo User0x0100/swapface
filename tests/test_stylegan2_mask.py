@@ -172,6 +172,7 @@ def test_mask_type_and_training_config() -> None:
     with pytest.raises((TypeError, ValueError), match="mask"):
         resolve_train_config(raw | {"loss": raw["loss"] | {"mask": {"weight": 1.0}}})
     # A disabled Mask must not create unused Mask loss configuration.
+    raw["discriminator"]["img_resolution"] = 512
     disabled = dict(raw)
     disabled["generator"] = {"type": "stylegan2", "img_resolution": 512, "mask_enabled": False}
     assert "mask" not in resolve_train_config(disabled)["loss"]

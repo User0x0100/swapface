@@ -4,9 +4,11 @@
 
 ## 生成器
 
+现行自有网络统一使用 LeakyReLU(0.2) 替代原 SiLU（包括身份映射与 HQRefiner）。旧 SiLU 权重的形状虽相同，但输出语义不同。检查点协议升级为 v10，旧版本禁止直接推理、导出与 Resume；需要复现旧模型时使用原代码版本或已导出的 ONNX。显式 Branch 仍可初始化新训练。
+
 `[generator].type` 有三个选项：
 
-- `inswapper`：完整分辨率 U-Net。`FromRGB → Encoder → LatentBlock → Decoder → ToRGB`；Bottleneck 使用 `WSpaceMap + IDInject/FiLM`：L2 归一化身份向量先乘以 `sqrt(id_dim)` 恢复单位 RMS，再通过固定 `Linear(id_dim, id_dim) → SiLU → Linear(id_dim, id_dim)`（无残差，权重采用 PyTorch 默认初始化，偏置零初始化）生成共享 W，各 FiLM 使用独立仿射层从同一 W 生成 gamma/beta，直接计算 `x * gamma + beta`，不执行实例归一化。每个 IDInject 的两次卷积输出均先进行逐样本 CHW RMS 归一化（无可学习参数、FP32 计算、eps=1e-5），再进行 FiLM；主残差通路不归一化。这样残差增量的 RMS 由最后一组 FiLM 的 gamma/beta 决定，而不随输入幅值成比例增长。`latent_resolution` 控制瓶颈分辨率，`num_latent` 控制身份残差块数量，`base_ch/max_ch` 控制各分辨率通道。`skip_mode = "cat" | "add"`；`skip_layers` 按 Decoder 从瓶颈向外、从 0 开始编号。空数组禁用跨级连接，最后一层是 FromRGB 与最高分辨率 Decoder 输出的融合。`latent_resolution >= 2`（Bottleneck 的反射填充卷积要求空间尺寸至少为 2）；仅缓存实际启用的 Skip 特征。
+- `inswapper`：完整分辨率 U-Net，所有激活采用 LeakyReLU(0.2)。`FromRGB → Encoder → LatentBlock → Decoder → ToRGB`；Bottleneck 使用 `WSpaceMap + IDInject/FiLM`：L2 归一化身份向量先乘以 `sqrt(id_dim)` 恢复单位 RMS，再通过固定 `Linear(id_dim, id_dim) → LeakyReLU(0.2) → Linear(id_dim, id_dim)`（无残差，权重采用 PyTorch 默认初始化，偏置零初始化）生成共享 W，各 FiLM 使用独立仿射层从同一 W 生成 gamma/beta，直接计算 `x * gamma + beta`，不执行实例归一化。每个 IDInject 的两次卷积输出均先进行逐样本 CHW RMS 归一化（无可学习参数、FP32 计算、eps=1e-5），再进行 FiLM；主残差通路不归一化。这样残差增量的 RMS 由最后一组 FiLM 的 gamma/beta 决定，而不随输入幅值成比例增长。`latent_resolution` 控制瓶颈分辨率，`num_latent` 控制身份残差块数量，`base_ch/max_ch` 控制各分辨率通道。`skip_mode = "cat" | "add"`；`skip_layers` 按 Decoder 从瓶颈向外、从 0 开始编号。空数组禁用跨级连接，最后一层是 FromRGB 与最高分辨率 Decoder 输出的融合。`latent_resolution >= 2`（Bottleneck 的反射填充卷积要求空间尺寸至少为 2）；仅缓存实际启用的 Skip 特征。
 - `dfm`：DFM 风格的全局属性瓶颈，默认复用 InSwapper 的 CNN Encoder/Decoder；可用独立的残差编解码器。两种结构均不使用跨级 Skip。Encoder 特征经 1×1 卷积压缩通道、Flatten、Linear 得到全局属性向量；属性投影与独立身份投影相加后激活并恢复空间特征，由共享 Decoder 生成完整 RGB。classic 的加法注入等价于拼接后线性变换。residual 在属性投影前额外执行 `attributes * (1 + gamma_delta)`，其所有身份条件仍可在服务端预计算。
 - `stylegan2`：直接生成完整分辨率 RGB，维持 StyleSwap Target 编码和多分辨率注入。参数：`w_dim`、`mapping_layers`、`start_resolution`、`channels`、`target_inject_mode`、`target_inject_layers`。可选 `mask_enabled`、`mask_noise_blank_level`、`mask_guidance_epsilon`、`mask_guidance_interpolation`。
 
@@ -28,9 +30,9 @@ base_ch = 64
 max_ch = 256
 ```
 
-**轻量残差编解码器**：在上面的 `[generator]` 中加入 `architecture = "residual"`，使用 `new` 新建训练；省略该字段或填 `"classic"` 完全保留旧结构、配置散列及检查点。128 像素时，图像路径先用 5×5 stride-2 卷积到 64²，之后用 3×3 stride-2 到 32²、16²、8²；每次解码用 3×3 卷积 + PixelShuffle ×2，上采样至 16²、32²、64²、128²（256、128、64、32 通道），最后用线性 3×3 输出 RGB。编码器与解码器在瓶颈上方最靠近的两个中间尺度设置残差块（仅取存在的中间级，不含 RGB 输出尺度）。例如 8² 瓶颈对应 16²、32²，16² 瓶颈对应 32²、64²。解码器只在残差分支的第一层卷积之后、激活之前应用 FiLM，不调制恒等路径。拆分导出时服务端预计算全部身份条件：本例为 4096 维 seed + 512 维 FiLM16 + 256 维 FiLM32 + 1024 维属性 gamma_delta = 5888 维。增量对应的投影行与偏置均零初始化，初始调制系数为 1。其他尺寸按实际经过的解码级计算，取导出清单 `condition_width`。现有旧 residual 权重不兼容新版结构，须使用 `new` 从头训练。classic 检查点不受影响；不同模型的身份条件不可混用。
+**轻量残差编解码器**：在上面的 `[generator]` 中加入 `architecture = "residual"`，使用 `new` 新建训练；省略该字段或填 `"classic"` 保留 classic 编解码器结构。128 像素时，图像路径先用 5×5 stride-2 卷积到 64²，之后用 3×3 stride-2 到 32²、16²、8²；每次解码用 3×3 卷积 + PixelShuffle ×2，上采样至 16²、32²、64²、128²（256、128、64、32 通道），最后用线性 3×3 输出 RGB。编码器与解码器在瓶颈上方最靠近的两个中间尺度设置残差块（仅取存在的中间级，不含 RGB 输出尺度）。例如 8² 瓶颈对应 16²、32²，16² 瓶颈对应 32²、64²。解码器只在残差分支的第一层卷积之后、激活之前应用 FiLM，不调制恒等路径。拆分导出时服务端预计算全部身份条件：本例为 4096 维 seed + 512 维 FiLM16 + 256 维 FiLM32 + 1024 维属性 gamma_delta = 5888 维。增量对应的投影行与偏置均零初始化，初始调制系数为 1。其他尺寸按实际经过的解码级计算，取导出清单 `condition_width`。现有旧 residual 权重不兼容新版结构，须使用 `new` 从头训练。不同模型的身份条件不可混用。
 
-目标图像必须通过全局瓶颈，源身份可在每次推理时独立切换。DFM 的属性编码器、全局瓶颈与解码器采用 LeakyReLU（负半轴斜率 0.2），按 fan-in 使用与激活匹配的 Kaiming 增益及零偏置，避免深层 SiLU 对低幅值信号的累积衰减与高幅值信号的放大；身份 WSpaceMap 仍使用 SiLU，身份投影及最终 RGB 保留较低的初始化增益。不增加归一化或模型配置项，不改变 InSwapper。身份输入固定为 512 维。该设计减少空间特征直接泄漏，但不保证身份与属性自动解耦；仍使用原训练损失和采样机制。DFM 与现有 InSwapper 的权重结构不同，需新建 Run，不改变旧模型的 Resume 语义。
+目标图像必须通过全局瓶颈，源身份可在每次推理时独立切换。DFM 的属性编码器、全局瓶颈与解码器采用 LeakyReLU（负半轴斜率 0.2），按 fan-in 使用与激活匹配的 Kaiming 增益及零偏置，避免深层 SiLU 对低幅值信号的累积衰减与高幅值信号的放大；身份 WSpaceMap 同样使用 LeakyReLU(0.2)，身份投影及最终 RGB 保留原初始化增益。不增加归一化或模型配置项。身份输入固定为 512 维。该设计减少空间特征直接泄漏，但不保证身份与属性自动解耦；仍使用原训练损失和采样机制。DFM 与现有 InSwapper 的权重结构不同，需新建 Run。
 
 ### 通用面部损失区域（Masked Loss）
 
@@ -84,7 +86,7 @@ mode = "face"  # full（默认，省略配置保持历史行为）/ face
 
 `runs/<run_id>/config.toml` 在创建后保持严格不可变；通过 `resume` / `recover` 显式传入的 `--compile-mode`/`--compile-module` 覆盖项持久化记录在 `metadata.json["train_overrides"]` 并同步更新 `config.resolved.json` 与 `prior_config_sha256` 历史。
 
-Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=9`（全局格式版本递增，旧 v8 检查点需使用旧版代码推理或显式 Branch）、普通 Generator 与 HQ 继续共用 `TRAINING_SEMANTICS_VERSION=25`；抗混叠采样、HQ 损失改进及 `UNetDiscriminatorSN` 的 `parametrizations.spectral_norm` 自动键名迁移不改变检查点协议，满足原有 Resume 校验的检查点可直接恢复并使用新实现。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。
+Branch 直接尝试加载 Generator 权重（`load_state_dict(strict=True)`），不再比较来源检查点的模型配置、对齐方式、身份编码器、训练精度或训练语义版本。优先继承 `training_state.net_g`，没有训练权重时可以继承 `net_g.state_dict`（EMA/推理模型），也支持直接保存的原始 Generator `state_dict`。Generator 权重的键名或张量形状不兼容时会明确报错，不会悄悄进行部分加载。判别器权重如果能够完整加载就继承；否则自动重新初始化，并把实际结果写入新 Run 的 `metadata.json`。`--reset-discriminator` 可以强制重置判别器。对于无 step 元数据的模型，默认从 step 0 开始，也可用 `--step` 显式指定。Resume 仍要求原 Run 冻结配置及身份教师一致。不支持旧版本 Coarse/HQ 模型或训练状态迁移。新格式 `CHECKPOINT_VERSION=10`（全局格式版本递增，旧 v9 及更早检查点需使用旧版代码推理或显式 Branch）、普通 Generator 与 HQ 继续共用 `TRAINING_SEMANTICS_VERSION=25`；抗混叠采样、HQ 损失改进及 `UNetDiscriminatorSN` 的 `parametrizations.spectral_norm` 自动键名迁移不改变检查点协议，满足原有 Resume 校验的检查点可直接恢复并使用新实现。检查点包含 `net_g`（EMA）、`net_d` 和 `training_state`（训练权重、优化器、scaler、scheduler）；`face_alignment` 与 Generator identity provider 一并校验。Resume 必须继续原 run 的冻结 canonical config。未显式指定 `discriminator.img_resolution` 时继承当前训练输出分辨率（普通 Generator 或 HQRefiner）；显式指定则必须一致。
 
 预览：`python -m swapface.swapper --model <step.pth> --video <video> --identity <image>`；直接运行完整 Generator，不再提供中间分辨率模式。
 
@@ -383,7 +385,7 @@ img_resolution = 512
 scope = "all"
 ```
 
-冻结的 InSwapper 或 DFM EMA 在 eval/no_grad 下产生低分辨率结果，使用其自身记录的身份编码器（而非 `identity.provider`）及匹配的数据对齐标准。独立 HQRefiner 接收两个 RGB 张量：低分辨率换脸结果和原始目标面部；双线性重采样在 HQRefiner 内部完成，两图拼接为六通道，随后通过原版 U-Net 结构生成高清输出。仅 HQRefiner 和当前判别器参与优化和保存。
+冻结的 InSwapper 或 DFM EMA 在 eval/no_grad 下产生低分辨率结果，使用其自身记录的身份编码器（而非 `identity.provider`）及匹配的数据对齐标准。独立 HQRefiner 接收两个 RGB 张量：低分辨率换脸结果和原始目标面部；双线性重采样在 HQRefiner 内部完成，两图拼接为六通道，随后通过采用 LeakyReLU(0.2) 的 U-Net 结构生成高清输出。仅 HQRefiner 和当前判别器参与优化和保存。
 
 复用现有训练数据、AMP、torch.compile、EMA、日志、预览与 Run 管理。设 X 为冻结基础生成器原始低清输出，Y 为 HQ 高清输出。HQ 的 L1、VGG 先将 Y、X 裁剪到显示值域 [-1,1]，再以 FP32 面积平均下采样后的 D(clamp(Y)) 和 clamp(X) 为比较对象，不使用高清原始目标脸作为重建真值。ID 直接使用原始分辨率的 Y 和 X，分别裁剪到显示值域并以其对应的采样网格执行相同的 ArcFace-112 对齐及几何恢复，再比较身份特征；不先将 Y 下采样到 X 的分辨率，也不使用 SRC identity embedding 直接监督 HQ。ID 阈值和空间梯度门控仍按配置生效（门控在高清输出梯度空间执行）。L1/VGG 始终对全部样本取均值，同身份与跨身份均可，`same_prob` 仅改变采样比例。Gaussian blur 按低清分辨率计算。GAN/R1 仍在高清空间执行；其他可选损失的监督目标不变，采样采用上述抗混叠路径。HQ 预览与梯度热力图使用相同的比较路径，低清参考先裁剪再放大显示。额外的 `hq_range_loss = mean(relu(abs(Y)-1))`（固定系数 1）使越界像素仍有直接回归梯度，训练及热力图一致；没有硬投影，也不修改模型输出或推理结构。VGG 配置在启动时按最深池化层校验实际损失分辨率。低清一致性由损失驱动，并不保证高清高频身份细节完全一致。
 

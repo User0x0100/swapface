@@ -52,6 +52,8 @@ def test_config_and_independent_forward(tmp_path):
     assert "id_dim" not in model.network_cfg
     assert "inswapper_checkpoint" not in model.network_cfg
     assert model.encoder[0][0].in_channels == 6
+    assert not any(isinstance(m, nn.SiLU) for m in model.modules())
+    assert all(m.negative_slope == 0.2 for m in model.modules() if isinstance(m, nn.LeakyReLU))
     assert resolved["generator"]["type"] == "inswapper"
     x = torch.randn(2, 3, 16, 16)
     target = torch.randn(2, 3, 24, 28)
@@ -398,6 +400,16 @@ def test_antialias_preserves_training_semantics_version(network_type):
         checkpoint["training_config"]["semantics_version"] = other_version
         with pytest.raises(ValueError, match="训练语义版本不匹配"):
             _require_training_config(checkpoint)
+
+
+def test_old_activation_checkpoint_rejected_for_hq(tmp_path):
+    path = tmp_path / "old_hq.pth"
+    make_hq(path)
+    checkpoint = torch.load(path, weights_only=False)
+    checkpoint["version"] = CHECKPOINT_VERSION - 1
+    torch.save(checkpoint, path)
+    with pytest.raises(ValueError, match=f"v{CHECKPOINT_VERSION} checkpoint"):
+        load_hq_refiner(path)
 
 
 def make_hq(path):

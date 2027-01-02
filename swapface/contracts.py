@@ -6,8 +6,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-# v9: InSwapper residual normalization changes forward semantics without changing weight shapes.
-CHECKPOINT_VERSION = 9
+# v10: fixed LeakyReLU replaces SiLU in InSwapper, DFM identity mapping and HQRefiner.
+# The same weight shapes no longer imply the same forward semantics.
+CHECKPOINT_VERSION = 10
 
 
 class FaceAlignment(StrEnum):

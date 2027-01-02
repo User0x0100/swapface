@@ -21,9 +21,9 @@ def test_region_config_is_opt_in_and_backend_independent(kind):
     raw = _raw_config()
     if kind == "hq":
         raw["hq"] = {"inswapper_checkpoint": "teacher.pth", "input_resolution": 128,
-                     "img_resolution": raw["discriminator"]["img_resolution"]}
+                     "img_resolution": 512}
     elif kind != "inswapper":
-        raw["generator"] = {"type": kind, "img_resolution": raw["discriminator"]["img_resolution"]}
+        raw["generator"] = {"type": kind, "img_resolution": raw["generator"]["img_resolution"]}
         if kind == "stylegan2":
             raw["generator"]["mask_enabled"] = True
     baseline = resolve_train_config(raw)

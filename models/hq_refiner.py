@@ -8,9 +8,9 @@ from torch import Tensor, nn
 def _conv_block(in_ch: int, mid_ch: int, out_ch: int) -> nn.Sequential:
     return nn.Sequential(
         nn.Conv2d(in_ch, mid_ch, kernel_size=3, stride=1, padding=1),
-        nn.SiLU(),
+        nn.LeakyReLU(0.2),
         nn.Conv2d(mid_ch, out_ch, kernel_size=3, stride=1, padding=1),
-        nn.SiLU(),
+        nn.LeakyReLU(0.2),
     )
 
 

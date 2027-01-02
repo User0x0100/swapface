@@ -39,7 +39,10 @@ def test_dfm_configuration():
     raw["generator"]["architecture"] = "residual"
     residual = resolve_train_config(raw)["generator"]
     assert residual == resolved["generator"] | {"architecture": "residual"}
-    assert Generator(**residual).network_cfg == residual
+    model = Generator(**residual)
+    assert model.network_cfg == residual
+    assert not any(isinstance(m, torch.nn.SiLU) for m in model.modules())
+    assert all(m.negative_slope == 0.2 for m in model.modules() if isinstance(m, torch.nn.LeakyReLU))
     for bad in (dict(architecture="unknown"), dict(skip_layers=[]), dict(num_latent=6), dict(img_resolution=12),
                 dict(bottleneck_resolution=16), dict(bottleneck_resolution=3),
                 dict(bottleneck_channels=9), dict(bottleneck_dim=0), dict(id_dim=256)):

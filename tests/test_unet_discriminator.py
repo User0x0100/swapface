@@ -18,6 +18,7 @@ def raw_config():
 
 def test_single_unet_discriminator_and_r1_disabled():
     raw = raw_config()
+    raw["generator"]["img_resolution"] = 512
     raw["discriminator"] = {"type": "UNET", "img_resolution": 512, "base_ch": 8}
     config = resolve_train_config(raw)
     assert config["discriminator"] == {"type": "UNET", "img_resolution": 512, "base_ch": 8, "skip_connection": True}

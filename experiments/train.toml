@@ -147,19 +147,19 @@ same_prob = 0.2
 # 选择换脸 Generator；其他类型配置整组注释，不要重复定义 [generator]
 [generator]
 type = "inswapper"
-img_resolution = 512
+img_resolution = 128
 id_dim = 512
-latent_resolution = 8
-num_latent = 12
-base_ch = 8
-max_ch = 512
-# Decoder 从 Bottleneck 向外：0=64,1=128,2=256,3=512。
-skip_mode = "cat"  # "cat" 或 "add"
-skip_layers = [0,1,2,3,4,5]
+latent_resolution = 32
+num_latent = 6
+base_ch = 64
+max_ch = 256
+# Decoder 从 Bottleneck 向外：0=64,1=128；空数组禁用 Skip。
+skip_mode = "cat"
+skip_layers = []
 
 # [generator]
 # type = "dfm"
-# architecture = "residual"  # 可选新架构；省略为 classic，旧检查点继续使用原结构
+# architecture = "residual"  # 省略为 classic；旧版本检查点使用原代码或显式 Branch
 # img_resolution = 128
 # id_dim = 512
 # bottleneck_resolution = 8
@@ -167,7 +167,7 @@ skip_layers = [0,1,2,3,4,5]
 # bottleneck_dim = 1024
 # base_ch = 64
 # max_ch = 256
-# DFM 不使用跨瓶颈 skip；切换后需新建训练，判别器分辨率同步为 128。
+# DFM 不使用跨瓶颈 skip；切换后需新建训练。
 
 # [generator]
 # type = "stylegan2"
@@ -187,7 +187,7 @@ skip_layers = [0,1,2,3,4,5]
 # 独立 HQRefiner 训练：取消注释整个 [hq] 段即可启用，冻结所指定 checkpoint。
 # [generator] 仍为换脸训练保留；HQ 模式的低清模型结构由 checkpoint 决定。
 # HQ 接收低清换脸结果与原始目标脸；L1/VGG 比较显示域 HQ 下采样与 InSwapper 输出；ID 直接使用各自原始分辨率。
-# discriminator.img_resolution 必须匹配 hq.img_resolution。
+# 判别器分辨率自动继承 hq.img_resolution。
 # [hq]
 # inswapper_checkpoint = "/path/to/inswapper128.pth"
 # input_resolution = 128
@@ -198,7 +198,7 @@ skip_layers = [0,1,2,3,4,5]
 
 [discriminator]
 type = "FIR_MINIBATCH_STD"  # 或 INSTANCE_NORM_RESIDUAL、UNET
-img_resolution = 512
+# img_resolution 默认继承训练输出分辨率，显式指定时必须一致。
 base_ch = 8
 max_ch = 512
 minibatch_std_group_size = 4

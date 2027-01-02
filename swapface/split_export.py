@@ -55,6 +55,8 @@ def _pair_identity(
     generator_id = _stable_digest(generator, metadata={
         "network_cfg": generator.network_cfg,
         "face_alignment": generator.face_alignment,
+        # Parameter-free forward changes must also affect the model identity.
+        **({"activation": "leaky_relu_0.2"} if generator_type in ("inswapper", "dfm") else {}),
         **({"residual_norm": "chw_rms_v1"} if generator_type == "inswapper" else {}),
     })
     encoder_metadata: dict[str, Any] = {"provider": provider.name, "encoder_type": type(encoder).__qualname__}

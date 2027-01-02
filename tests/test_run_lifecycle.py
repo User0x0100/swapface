@@ -59,7 +59,7 @@ def test_run_freezes_source_and_canonical_config(prepared_run):
 def test_run_config_hash_and_canonical_validation(prepared_run):
     paths, canonical = prepared_run
     changed = copy.deepcopy(canonical)
-    changed["generator"]["skip_layers"] = []
+    changed["generator"]["skip_layers"] = [0]
     paths.resolved_config.write_text(json.dumps({"format_version": RESOLVED_CONFIG_FORMAT_VERSION, "config": changed}))
     with pytest.raises(ValueError, match="resolved config 已被修改"):
         load_resolved_config(paths)

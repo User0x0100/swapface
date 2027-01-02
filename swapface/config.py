@@ -271,7 +271,7 @@ class LossSection(_StrictModel):
 
 class InSwapperGeneratorConfig(_StrictModel):
     type: Literal["inswapper"] = "inswapper"
-    img_resolution: PositiveInt = 512
+    img_resolution: PositiveInt = 128
     id_dim: PositiveInt = 512
     latent_resolution: PositiveInt = 32
     num_latent: PositiveInt = 6
@@ -405,7 +405,7 @@ class HQConfig(_StrictModel):
 
 
 class _BaseDiscriminatorConfig(_StrictModel):
-    img_resolution: PositiveInt = 512
+    img_resolution: PositiveInt = 128
     base_ch: PositiveInt = 64
 
     @model_validator(mode="after")
@@ -615,6 +615,12 @@ class TrainConfig(_StrictModel):
     @model_validator(mode="after")
     def _validate_cross_sections(self) -> TrainConfig:
         resolution = self.hq.img_resolution if self.hq is not None else self.generator.img_resolution
+        if "img_resolution" not in self.discriminator.model_fields_set:
+            # Resolve the dependent default at the training-config boundary.
+            # Revalidate so the inherited resolution satisfies the D geometry.
+            self.discriminator = type(self.discriminator).model_validate(
+                self.discriminator.model_dump() | {"img_resolution": resolution}
+            )
         mask_enabled = self.hq is None and isinstance(self.generator, StyleGAN2GeneratorConfig) and self.generator.mask_enabled
         if mask_enabled:
             if self.loss.mask is None:

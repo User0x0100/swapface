@@ -4,6 +4,7 @@ Run: pytest -q tests/test_inswapper_architecture.py
 """
 
 import math
+import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,7 +23,7 @@ def main() -> None:
     torch.manual_seed(2026)
     mapping = WSpaceMap(512)
     torch.manual_seed(2026)
-    expected = nn.Sequential(nn.Linear(512, 512), nn.SiLU(), nn.Linear(512, 512))
+    expected = nn.Sequential(nn.Linear(512, 512), nn.LeakyReLU(0.2), nn.Linear(512, 512))
     nn.init.zeros_(expected[0].bias)
     nn.init.zeros_(expected[2].bias)
     assert len(mapping) == 3
@@ -42,7 +43,8 @@ def main() -> None:
             for block in net.latent_space.layers:
                 assert isinstance(block, IDInject)
                 assert isinstance(block.film0, FiLM)
-                assert isinstance(block.act, nn.SiLU)
+                assert isinstance(block.act, nn.LeakyReLU)
+                assert block.act.negative_slope == 0.2
                 assert block.conv0.padding_mode == block.conv1.padding_mode == "reflect"
             identity = torch.randn(1, 512, requires_grad=True)
             image = torch.randn(1, 3, 16, 16, requires_grad=True)
@@ -75,6 +77,22 @@ def main() -> None:
         loaded, _, step = load_generator(path)
         assert step == 1 and loaded.network_cfg == model.network_cfg
     print("PASS: InSwapper single-stage U-Net, FiLM bottleneck, skips, gradients, checkpoint")
+
+
+def test_default_inswapper_configuration() -> None:
+    raw = tomllib.loads((Path(__file__).parents[1] / "experiments/train.toml").read_text())
+    config = _normalize_generator({})
+    assert config == raw["generator"]
+    assert config["img_resolution"] == 128
+    with torch.device("meta"):
+        model = Generator()
+        direct = InSwapper()
+    assert model.network_cfg == config
+    assert direct.img_resolution == 128
+    assert not any(isinstance(m, nn.SiLU) for m in model.modules())
+    assert all(m.negative_slope == 0.2 for m in model.modules() if isinstance(m, nn.LeakyReLU))
+    assert direct.skip_layers == ()
+    assert len(direct.latent_space.layers) == 6
 
 
 def test_inswapper_architecture() -> None:

@@ -24,7 +24,7 @@ from misc.models.id_encoder import IDEncoderProvider
 from models.networks import Generator
 from swapface.contracts import CHECKPOINT_VERSION
 from swapface.export import OnnxExportOptions, build_parser, export_to_onnx
-from swapface.split_export import _pair_identity, export_split
+from swapface.split_export import _pair_identity, _stable_digest, export_split
 from swapface.split_identity import build_split_models
 
 
@@ -240,6 +240,8 @@ def _test_pair_identity() -> None:
         return _pair_identity(gen, enc, provider=provider, generator_type="inswapper", condition_width=64, batch_size=batch, layout=layout)
 
     initial = pair()
+    prior_id = _stable_digest(model, metadata={"network_cfg": model.network_cfg, "face_alignment": model.face_alignment, "residual_norm": "chw_rms_v1"})
+    assert initial["generator_id"] != prior_id  # pre-LeakyReLU identity had identical weights/config
     assert initial == pair(deepcopy(model), deepcopy(encoder)), "pair id must follow effective weights, not checkpoint packaging"
     assert initial["pair_id"] != pair(batch=2)["pair_id"]
     assert initial["pair_id"] != pair(layout="NCHW")["pair_id"]
@@ -256,6 +258,19 @@ def _test_pair_identity() -> None:
     with torch.no_grad():
         changed_encoder.backbone.weight[0, 0] += 0.125
     assert initial["encoder_id"] != pair(enc=changed_encoder)["encoder_id"]
+
+
+@pytest.mark.parametrize("kind", ["dfm", "stylegan2"])
+def test_activation_semantics_in_generator_identity(kind):
+    model = _generator(kind)
+    encoder = FakeEncoder()
+    pair = _pair_identity(model, encoder, provider=IDEncoderProvider.BLENDFACE,
+                          generator_type=kind, condition_width=64, batch_size=1, layout="NHWC")
+    prior_id = _stable_digest(model, metadata={"network_cfg": model.network_cfg, "face_alignment": model.face_alignment})
+    if kind == "dfm":
+        assert pair["generator_id"] != prior_id
+    else:
+        assert pair["generator_id"] == prior_id  # unaffected architecture keeps its identity
 
 
 def _test_failure_cleanup(root: Path) -> None:
